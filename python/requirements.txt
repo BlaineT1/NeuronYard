@@ -1,0 +1,8 @@
+# PyTorch with CUDA comes from its own index:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+numpy
+transformers
+peft
+datasets
+accelerate
+pillow

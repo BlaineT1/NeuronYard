@@ -1,0 +1,18 @@
+# dependencies and build output
+node_modules/
+out/
+dist/
+
+# Python environment and caches
+.venv/
+__pycache__/
+*.pyc
+
+# test runs, screenshots and local tool settings
+.uitest/
+.claude/
+*.log
+
+# secrets (the app stores its key in Electron's encrypted settings, never here)
+.env
+.env.*
