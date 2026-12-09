@@ -55,7 +55,7 @@ the last one. Every retrain makes a new version: *Kevin V1*, *Kevin V2*, *Kevin 
 Open **PowerShell** and run:
 
 ```powershell
-git clone https://github.com/OWNER/NeuronYard.git
+git clone https://github.com/BlaineT1/NeuronYard.git
 cd NeuronYard
 npm.cmd install
 npm.cmd run build
