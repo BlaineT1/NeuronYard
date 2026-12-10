@@ -6,30 +6,46 @@ import { fmtMetric } from "../format";
 
 // ---------------------------------------------------------------- brand
 
-/** NeuronYard's mark: a tiny 3-4-2 network. */
+/** NeuronYard's mark: a hexagon of nodes around a centre node, matching the app icon (build/icon-source.png). */
+const HEX: [number, number][] = [
+  [16, 7], // top
+  [25.5, 11.5], // upper right
+  [25.5, 20.5], // lower right
+  [16, 25], // bottom
+  [6.5, 20.5], // lower left
+  [6.5, 11.5], // upper left
+];
+
 export function LogoMark({ size = 28 }: { size?: number }) {
   const id = useId();
-  const cols: [number, number[]][] = [
-    [7, [9, 16, 23]],
-    [16, [5.5, 12, 20, 26.5]],
-    [25, [12, 20]],
-  ];
-  const nodes = cols.map(([x, ys]) => ys.map((y) => [x, y] as const));
+  const node = `url(#${id}n)`;
   return (
-    <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden>
+    <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden style={{ overflow: "visible" }}>
       <defs>
-        <linearGradient id={`${id}g`} x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0" stopColor="#b39dff" />
-          <stop offset="0.5" stopColor="#6d8bff" />
-          <stop offset="1" stopColor="#2dd4ee" />
-        </linearGradient>
+        <radialGradient id={`${id}n`} cx="0.38" cy="0.28" r="0.8">
+          <stop offset="0" stopColor="#f3eeff" />
+          <stop offset="0.45" stopColor="#b49cff" />
+          <stop offset="1" stopColor="#7c4dff" />
+        </radialGradient>
+        <filter id={`${id}glow`} x="-30%" y="-30%" width="160%" height="160%">
+          <feGaussianBlur stdDeviation="1.1" />
+        </filter>
       </defs>
-      <g stroke={`url(#${id}g)`} strokeWidth="0.9" opacity="0.55">
-        {nodes.slice(0, -1).map((a, i) => a.flatMap(([x1, y1]) => nodes[i + 1].map(([x2, y2]) => <line key={`${i}${x1}${y1}${x2}${y2}`} x1={x1} y1={y1} x2={x2} y2={y2} />)))}
+      <g stroke="#9479ff" strokeWidth="1.15" strokeLinecap="round">
+        {HEX.map(([x, y], i) => {
+          const [nx, ny] = HEX[(i + 1) % HEX.length];
+          return <line key={`e${i}`} x1={x} y1={y} x2={nx} y2={ny} />;
+        })}
+        {HEX.map(([x, y], i) => (
+          <line key={`s${i}`} x1={16} y1={16} x2={x} y2={y} />
+        ))}
       </g>
-      {nodes.flat().map(([x, y], i) => (
-        <circle key={i} cx={x} cy={y} r={x === 25 ? 2.9 : 2.4} fill={`url(#${id}g)`} />
-      ))}
+      <g fill="#7c4dff" opacity="0.55" filter={`url(#${id}glow)`}>
+        {HEX.map(([x, y], i) => <circle key={i} cx={x} cy={y} r={2.6} />)}
+        <circle cx={16} cy={16} r={2.9} />
+      </g>
+      {HEX.map(([x, y], i) => <circle key={i} cx={x} cy={y} r={2.6} fill={node} />)}
+      <circle cx={16} cy={16} r={2.9} fill={node} />
     </svg>
   );
 }
