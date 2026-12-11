@@ -4,6 +4,10 @@ import os from "node:os";
 import type { GpuStats } from "../shared/types";
 
 let timer: NodeJS.Timeout | null = null;
+let polling = false;
+/** Set once nvidia-smi turns out to be missing, so it is not looked for every 2 seconds. */
+let noNvidiaSmi = false;
+const num = (s: string | undefined) => (Number.isFinite(Number(s)) ? Number(s) : 0);
 let lastCpu = os.cpus();
 
 function cpuPercent(): number {
@@ -22,13 +26,17 @@ function cpuPercent(): number {
 }
 
 function queryGpus(): Promise<GpuStats["gpus"]> {
+  if (noNvidiaSmi) return Promise.resolve([]);
   return new Promise((resolve) => {
     execFile(
       "nvidia-smi",
       ["--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw", "--format=csv,noheader,nounits"],
       { windowsHide: true, timeout: 4000 },
       (err, stdout) => {
-        if (err) return resolve([]);
+        if (err) {
+          if ((err as NodeJS.ErrnoException).code === "ENOENT") noNvidiaSmi = true;
+          return resolve([]);
+        }
         resolve(
           stdout
             .trim()
@@ -37,12 +45,12 @@ function queryGpus(): Promise<GpuStats["gpus"]> {
             .map((line) => {
               const [index, name, util, used, total, temp, power] = line.split(",").map((s) => s.trim());
               return {
-                index: Number(index),
-                name: name.replace(/^NVIDIA GeForce /, ""),
-                util: Number(util),
-                memUsedMb: Number(used),
-                memTotalMb: Number(total),
-                tempC: Number(temp),
+                index: num(index),
+                name: (name ?? "GPU").replace(/^NVIDIA GeForce /, ""),
+                util: num(util),
+                memUsedMb: num(used),
+                memTotalMb: num(total),
+                tempC: num(temp),
                 powerW: Number.isFinite(Number(power)) ? Number(power) : null,
               };
             }),
@@ -61,14 +69,24 @@ export async function readStats(): Promise<GpuStats> {
   };
 }
 
+/** Poll every `everyMs`, starting the next poll only after the last one finished (nvidia-smi can be slow). */
 export function startPolling(send: (s: GpuStats) => void, everyMs = 2000) {
   stopPolling();
-  const tick = async () => send(await readStats());
+  polling = true;
+  const tick = async () => {
+    if (!polling) return;
+    try {
+      send(await readStats());
+    } catch {
+      /* skip this one */
+    }
+    if (polling) timer = setTimeout(tick, everyMs);
+  };
   void tick();
-  timer = setInterval(tick, everyMs);
 }
 
 export function stopPolling() {
-  if (timer) clearInterval(timer);
+  polling = false;
+  if (timer) clearTimeout(timer);
   timer = null;
 }

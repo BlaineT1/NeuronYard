@@ -1,9 +1,9 @@
 import { useEffect, useState, type ReactElement } from "react";
-import { Activity, AlertTriangle, Code2, FileCode2, Folder, FolderOpen, Layers, LineChart as LineIcon, MessageCircle, Play, Scale, TrendingDown, Wand2 } from "lucide-react";
-import type { AIEntry } from "../../../shared/types";
+import { Activity, AlertTriangle, Check, Code2, FileCode2, Folder, FolderOpen, Layers, LineChart as LineIcon, MessageCircle, Pencil, Play, RotateCcw, Scale, Trash2, TrendingDown, Wand2, X } from "lucide-react";
+import type { AIEntry, VersionInfo } from "../../../shared/types";
 import { CompareTable, SampleCompare, sideFromVersion } from "../components/Compare";
 import { ema, Legend, LineChart } from "../components/Chart";
-import { Card, Delta, KIND, KindIcon, Stat, StatusBadge } from "../components/ui";
+import { Card, Delta, ErrorBox, errText, KIND, KindIcon, Stat, StatusBadge } from "../components/ui";
 import { fmtCount, fmtDate, fmtDuration, fmtMetric } from "../format";
 import { store, useStore } from "../store";
 import { AskModel } from "./AskModel";
@@ -13,17 +13,19 @@ import { TrainNextDialog, TrainRequest } from "./TrainNextDialog";
 
 type Tab = "live" | "versions" | "ask" | "code";
 
-export function AIPage({ id, onBack }: { id: string; onBack: () => void }) {
+export function AIPage({ id, onBack, onOpenSettings }: { id: string; onBack: () => void; onOpenSettings: () => void }) {
   const aisVersion = useStore((s) => s.aisVersion);
   const run = useStore((s) => s.run);
   const codegen = useStore((s) => s.codegen[id]);
+  const otherGen = useStore((s) => Object.values(s.codegen).some((c) => c.running && c.aiId !== id));
   const [ai, setAi] = useState<AIEntry | null>(null);
   const [tab, setTab] = useState<Tab>("versions");
   const [dialog, setDialog] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [renaming, setRenaming] = useState<string | null>(null);
 
   useEffect(() => {
-    void window.ny.getAI(id).then(setAi);
+    void window.ny.getAI(id).then(setAi, (e) => setError(errText(e)));
   }, [id, aisVersion]);
 
   const myRun = run && run.aiId === id ? run : null;
@@ -31,43 +33,79 @@ export function AIPage({ id, onBack }: { id: string; onBack: () => void }) {
     if (myRun?.running) setTab("live");
   }, [myRun?.runId, myRun?.running]);
 
-  if (!ai) return <div className="page" />;
+  const remove = async () => {
+    if (!window.confirm(`Remove ${ai?.settings?.name ?? "this AI"} from NeuronYard?\n\nIts folder and every trained version stay on disk, so you can add it back later with “Open an AI folder”.`)) return;
+    try {
+      await window.ny.removeAI(id);
+      store.dismissCodegen(id);
+      store.refreshAIs();
+      onBack();
+    } catch (e) {
+      setError(errText(e));
+    }
+  };
+
+  if (!ai) return <div className="page">{error && <ErrorBox text={error} />}</div>;
   const s = ai.settings;
   if (!s)
     return (
       <div className="page">
         <button className="link" onClick={onBack}>← All AIs</button>
-        <div className="alert bad">{ai.error}</div>
+        <div className="alert bad">
+          <div className="grow">
+            <b>{ai.error}.</b> <span className="mono small">{ai.dir}</span>
+            <div className="muted small">If you moved the folder, remove it here and add it back with “Open an AI folder”.</div>
+          </div>
+          <button className="btn sm" onClick={() => void remove()}><Trash2 size={13} /> Remove from list</button>
+        </div>
       </div>
     );
 
   const busyElsewhere = !!(run?.running && run.aiId !== id);
+  const training = !!myRun?.running;
   const start = async (req: TrainRequest = {}) => {
     setError(null);
     setDialog(false);
     try {
       const r = await window.ny.startTraining(id, req);
       store.beginRun({ runId: r.runId, aiId: id, version: r.version });
+      store.refreshAIs(); // so a new version shows up in the list right away
       setTab("live");
     } catch (e) {
-      setError(cleanErr(e));
+      setError(errText(e));
     }
   };
   const regenerate = async (change?: string) => {
     setError(null);
+    store.resetCodegen(id, change);
     try {
-      store.resetCodegen(id);
       await window.ny.regenerate(id, change);
     } catch (e) {
-      setError(cleanErr(e));
+      // Refused before it started (for example something else is running): show it in the panel, with a way out.
+      store.failCodegen(id, errText(e));
+    }
+  };
+  const saveName = async () => {
+    if (renaming == null) return;
+    try {
+      await window.ny.renameAI(id, renaming);
+      setRenaming(null);
+      store.refreshAIs();
+    } catch (e) {
+      setError(errText(e));
     }
   };
 
+  // A failed "Change with Claude" on an AI that still has working code can be dismissed back to its versions.
   const showCodegen = codegen && (codegen.running || codegen.error || (codegen.result && ai.versions.length === 0 && !myRun));
   const last = ai.versions[ai.versions.length - 1];
   const params = last?.metrics?.params;
   const trainLabel = `Train V${(last?.version ?? 0) + 1}`;
+  const canResume = !!last?.resumable && !training;
+  const blocked = training || busyElsewhere || !!codegen?.running || otherGen;
+  const blockedWhy = training ? "Training is running" : busyElsewhere ? "Another AI is training" : otherGen ? "Claude is writing code for another AI" : codegen?.running ? "Claude is writing this AI's code" : undefined;
   const onTrain = () => (ai.versions.length ? setDialog(true) : void start());
+  const statusOfVersion = (v: VersionInfo) => statusOf(v.metrics!.status, training && myRun?.version === v.version);
 
   return (
     <div className="page">
@@ -75,7 +113,24 @@ export function AIPage({ id, onBack }: { id: string; onBack: () => void }) {
         <KindIcon kind={s.kind} size={60} />
         <div className="grow min0">
           <div className="ai-hero-title">
-            <h1>{s.name}</h1>
+            {renaming != null ? (
+              <form
+                className="rename"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void saveName();
+                }}
+              >
+                <input autoFocus maxLength={60} value={renaming} onChange={(e) => setRenaming(e.target.value)} onKeyDown={(e) => e.key === "Escape" && setRenaming(null)} aria-label="New name" />
+                <button className="btn sm primary" disabled={!renaming.trim()} title="Save name"><Check size={13} /></button>
+                <button type="button" className="btn sm ghost" onClick={() => setRenaming(null)} title="Cancel"><X size={13} /></button>
+              </form>
+            ) : (
+              <>
+                <h1>{s.name}</h1>
+                <button className="btn ghost icon sm" title="Rename" aria-label="Rename" onClick={() => setRenaming(s.name)}><Pencil size={13} /></button>
+              </>
+            )}
             {last && <span className="vbadge lg">V{myRun?.running ? myRun.version : last.version}</span>}
           </div>
           <div className="ai-meta">
@@ -92,14 +147,22 @@ export function AIPage({ id, onBack }: { id: string; onBack: () => void }) {
           <button className="btn" onClick={() => void window.ny.openFolder(id)}>
             <FolderOpen size={15} /> Open folder
           </button>
-          {!myRun?.running && !showCodegen && !(tab === "live" && myRun) && (
-            <button className="btn primary" disabled={!ai.hasCode || busyElsewhere || !!codegen?.running} title={busyElsewhere ? "Another AI is training" : undefined} onClick={onTrain}>
+          <button className="btn ghost icon" title="Remove from NeuronYard (keeps the folder)" aria-label="Remove from NeuronYard" disabled={training || !!codegen?.running} onClick={() => void remove()}>
+            <Trash2 size={15} />
+          </button>
+          {canResume && !showCodegen && (
+            <button className="btn" disabled={blocked} title={blockedWhy} onClick={() => void start({ resume: true })}>
+              <RotateCcw size={14} /> Resume V{last.version}
+            </button>
+          )}
+          {!training && !showCodegen && !(tab === "live" && myRun) && (
+            <button className="btn primary" disabled={!ai.hasCode || blocked} title={blockedWhy} onClick={onTrain}>
               <Play size={14} fill="currentColor" /> {trainLabel}
             </button>
           )}
         </div>
       </header>
-      {error && <div className="alert bad"><div>{error}</div></div>}
+      {error && <ErrorBox text={error} onDismiss={() => setError(null)} />}
       {busyElsewhere && (
         <div className="alert warn">
           <AlertTriangle size={16} className="alert-icon" />
@@ -108,36 +171,46 @@ export function AIPage({ id, onBack }: { id: string; onBack: () => void }) {
       )}
 
       {showCodegen && codegen ? (
-        <CodegenPanel view={codegen} name={s.name} onTrain={() => void start()} onRetry={() => void regenerate()} />
+        <CodegenPanel
+          view={codegen}
+          name={s.name}
+          hasCode={ai.hasCode}
+          onTrain={() => void start()}
+          onRetry={() => void regenerate(codegen.change)}
+          onCancel={() => void window.ny.cancelCodegen()}
+          onDismiss={() => store.dismissCodegen(id)}
+          onOpenSettings={onOpenSettings}
+        />
       ) : !ai.hasCode ? (
         <div className="empty">
           <span className="empty-step-icon"><Wand2 size={17} /></span>
           <b>This AI has no code yet</b>
           <span className="muted small">Claude writes its ai.py from the settings you chose, then tests it on your GPU.</span>
-          <button className="btn primary" onClick={() => void regenerate()}><Wand2 size={15} /> Generate it with Claude</button>
+          <button className="btn primary" disabled={busyElsewhere || otherGen} title={blockedWhy} onClick={() => void regenerate()}><Wand2 size={15} /> Generate it with Claude</button>
+          {(busyElsewhere || otherGen) && <span className="muted-2 small">{blockedWhy}; try again when it finishes.</span>}
         </div>
       ) : (
         <>
-          <nav className="tabs">
+          <nav className="tabs" role="tablist">
             {myRun && (
-              <button className={tab === "live" ? "on" : ""} onClick={() => setTab("live")}>
+              <button role="tab" aria-selected={tab === "live"} className={tab === "live" ? "on" : ""} onClick={() => setTab("live")}>
                 {myRun.running ? <i className="pulse" /> : <Activity size={15} />} {myRun.running ? "Training" : "Last run"}
               </button>
             )}
-            <button className={tab === "versions" ? "on" : ""} onClick={() => setTab("versions")}>
+            <button role="tab" aria-selected={tab === "versions"} className={tab === "versions" ? "on" : ""} onClick={() => setTab("versions")}>
               <Layers size={15} /> Versions <span className="tab-count">{ai.versions.length}</span>
             </button>
-            <button className={tab === "ask" ? "on" : ""} onClick={() => setTab("ask")}>
+            <button role="tab" aria-selected={tab === "ask"} className={tab === "ask" ? "on" : ""} onClick={() => setTab("ask")}>
               <MessageCircle size={15} /> {s.kind === "chatbot" ? "Chat" : "Try it"}
             </button>
-            <button className={tab === "code" ? "on" : ""} onClick={() => setTab("code")}>
+            <button role="tab" aria-selected={tab === "code"} className={tab === "code" ? "on" : ""} onClick={() => setTab("code")}>
               <Code2 size={15} /> Code
             </button>
           </nav>
           {tab === "live" && myRun && <TrainingDashboard run={myRun} ai={ai} onAsk={() => setTab("ask")} onTrainNext={() => setDialog(true)} />}
-          {tab === "versions" && <Versions ai={ai} onTrain={onTrain} trainLabel={trainLabel} />}
-          {tab === "ask" && <AskModel ai={ai} />}
-          {tab === "code" && <CodeTab ai={ai} busy={!!myRun?.running || busyElsewhere} onChange={(c) => void regenerate(c)} />}
+          {tab === "versions" && <Versions ai={ai} onTrain={onTrain} trainLabel={trainLabel} canTrain={!blocked} statusOfVersion={statusOfVersion} />}
+          {tab === "ask" && <AskModel ai={ai} paused={training || busyElsewhere || !!codegen?.running || otherGen} />}
+          {tab === "code" && <CodeTab ai={ai} busy={blocked} onChange={(c) => void regenerate(c)} />}
         </>
       )}
       {dialog && <TrainNextDialog ai={ai} onClose={() => setDialog(false)} onStart={(r) => void start(r)} />}
@@ -145,14 +218,16 @@ export function AIPage({ id, onBack }: { id: string; onBack: () => void }) {
   );
 }
 
-function cleanErr(e: unknown) {
-  const m = e instanceof Error ? e.message : String(e);
-  return m.replace(/^Error invoking remote method '[^']+': (Error: )?/, "");
-}
+/** The live run's version shows as training whatever its file says (a resumed run still reads "stopped"); a "training" file that isn't live was cut off. */
+const statusOf = (s: string, live: boolean) => (live ? "training" : s === "training" ? "failed" : s) as "done" | "stopped" | "failed" | "training";
 
-const statusOf = (s: string) => (s === "training" ? "failed" : s) as "done" | "stopped" | "failed";
-
-function Versions({ ai, onTrain, trainLabel }: { ai: AIEntry; onTrain: () => void; trainLabel: string }) {
+function Versions({ ai, onTrain, trainLabel, canTrain, statusOfVersion }: {
+  ai: AIEntry;
+  onTrain: () => void;
+  trainLabel: string;
+  canTrain: boolean;
+  statusOfVersion: (v: VersionInfo) => ReturnType<typeof statusOf>;
+}) {
   const vs = ai.versions.filter((v) => v.metrics);
   const done = vs.filter((v) => v.metrics!.status === "done");
   const [selected, setSelected] = useState<number | null>(done.length ? done[done.length - 1].version : vs.length ? vs[vs.length - 1].version : null);
@@ -162,7 +237,7 @@ function Versions({ ai, onTrain, trainLabel }: { ai: AIEntry; onTrain: () => voi
         <span className="empty-step-icon"><Play size={16} /></span>
         <b>No versions yet</b>
         <span className="muted small">Train V1 and it shows up here, with its charts and answers.</span>
-        <button className="btn primary" onClick={onTrain}><Play size={14} fill="currentColor" /> Train V1</button>
+        <button className="btn primary" disabled={!canTrain} onClick={onTrain}><Play size={14} fill="currentColor" /> Train V1</button>
       </div>
     );
   const cur = vs.find((v) => v.version === selected) ?? vs[vs.length - 1];
@@ -185,7 +260,7 @@ function Versions({ ai, onTrain, trainLabel }: { ai: AIEntry; onTrain: () => voi
       <aside className="vlist">
         <div className="vlist-head">
           <h3>History</h3>
-          <button className="btn sm" onClick={onTrain}><Play size={11} fill="currentColor" /> {trainLabel}</button>
+          <button className="btn sm" disabled={!canTrain} onClick={onTrain}><Play size={11} fill="currentColor" /> {trainLabel}</button>
         </div>
         <div className="vlist-items">
           {[...vs].reverse().map((v) => {
@@ -198,7 +273,7 @@ function Versions({ ai, onTrain, trainLabel }: { ai: AIEntry; onTrain: () => voi
                 <div className="vitem-body">
                   <div className="vitem-top">
                     <b>V{v.version}</b>
-                    {mm.status !== "done" && <StatusBadge status={statusOf(mm.status)} small />}
+                    {mm.status !== "done" && <StatusBadge status={statusOfVersion(v)} small />}
                     <span className="grow" />
                     <span className="vitem-date">{fmtDate(mm.finished_at ?? mm.started_at)}</span>
                   </div>
@@ -220,11 +295,14 @@ function Versions({ ai, onTrain, trainLabel }: { ai: AIEntry; onTrain: () => voi
       <div className="vdetail">
         <div className="vdetail-head">
           <h2>{ai.settings?.name} V{cur.version}</h2>
-          <StatusBadge status={statusOf(m.status)} />
+          <StatusBadge status={statusOfVersion(cur)} />
           <span className="grow" />
           <span className="muted small">{prev ? `compared with V${prev.version}` : "first version"}</span>
         </div>
-        {m.error && <div className="alert bad"><div>V{cur.version} failed: {m.error}</div></div>}
+        {m.error && statusOfVersion(cur) !== "training" && <ErrorBox title={`V${cur.version} ${m.status === "stopped" ? "stopped" : "failed"}:`} text={m.error} />}
+        {cur.resumable && statusOfVersion(cur) !== "training" && cur.version === vs[vs.length - 1].version && (
+          <div className="muted small">A checkpoint was saved, so V{cur.version} can be resumed with “Resume V{cur.version}” above.</div>
+        )}
 
         <div className="kpis">
           <Stat label={headline ? `Final ${headline}` : "Score"} value={fmtMetric(hv)} accent sub={<Delta prev={pv} cur={hv} direction={headline ? m.directions?.[headline] : "lower"} small />} />

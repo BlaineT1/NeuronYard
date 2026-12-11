@@ -65,12 +65,18 @@ export function LineChart({ series, height = 200, xMax, empty = "Waiting for dat
   const H = fill ? Math.max(height, size.h) : height;
   const pad = { l: 46, r: 12, t: 12, b: 24 };
   const tf = (y: number) => (logY ? Math.log10(y) : y);
-  const xs = all.map((p) => p[0]);
-  const ys = all.map((p) => tf(p[1]));
-  const x0 = Math.min(...xs, 0);
-  const x1 = Math.max(xMax ?? 0, ...xs);
-  let y0 = Math.min(...ys);
-  let y1 = Math.max(...ys);
+  // Plain loops: spreading hundreds of thousands of points into Math.min overflows the stack.
+  let x0 = 0;
+  let x1 = xMax ?? 0;
+  let y0 = Infinity;
+  let y1 = -Infinity;
+  for (const [x, yRaw] of all) {
+    const y = tf(yRaw);
+    if (x < x0) x0 = x;
+    if (x > x1) x1 = x;
+    if (y < y0) y0 = y;
+    if (y > y1) y1 = y;
+  }
   if (y1 - y0 < 1e-9) {
     y0 -= 1;
     y1 += 1;
@@ -102,7 +108,7 @@ export function LineChart({ series, height = 200, xMax, empty = "Waiting for dat
       onMouseLeave={() => setHoverX(null)}
     >
       {W > 0 && (
-        <svg className="chart" width={W} height={H}>
+        <svg className="chart" width={W} height={H} role="img" aria-label={chartSummary(series)}>
           <defs>
             {drawn.map((s, i) => (
               <linearGradient key={i} id={`${id}a${i}`} x1="0" y1="0" x2="0" y2="1">
@@ -190,4 +196,15 @@ export function Legend({ series }: { series: Series[] }) {
       ))}
     </div>
   );
+}
+
+/** A one-line text version of a chart for screen readers: each series' latest value. */
+function chartSummary(series: { label: string; points: [number, number][] }[]): string {
+  return series
+    .filter((s) => s.points.length)
+    .map((s) => {
+      const [x, y] = s.points[s.points.length - 1];
+      return `${s.label}: ${Number.isFinite(y) ? y.toPrecision(4) : "n/a"} at step ${x}`;
+    })
+    .join("; ");
 }

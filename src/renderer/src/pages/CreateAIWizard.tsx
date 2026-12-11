@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AlertTriangle, ArrowLeft, ArrowRight, Check, Cpu, Database, FolderOpen, KeyRound, Rocket, Settings2, SlidersHorizontal, Sprout, Wand2, X } from "lucide-react";
 import type { AIKind, ApiKeyStatus, Approach, DataSource, Device, Hardware, TrainCfg, WizardInput } from "../../../shared/types";
 import { DataPicker } from "../components/DataPicker";
-import { KIND, KindIcon, LogoMark } from "../components/ui";
+import { errText, KIND, KindIcon, LogoMark, useDialog } from "../components/ui";
 import { fmtCount } from "../format";
 import { BASE_MODELS, baseModelVram, estimateTransformer, hardwareFor, recommendedBase, recommendedSize, sizePresets, type Arch, type SizeKey, type SizePreset } from "../sizing";
 import { useStore } from "../store";
@@ -37,11 +37,15 @@ const STEPS = [
   { short: "Review", sub: "Check and generate" },
 ];
 
-export function CreateAIWizard({ devices, onCancel, onCreated, onOpenSettings }: {
+/** Whole numbers of at least 1 (empty inputs arrive as 0 and are caught here). */
+const posInt = (v: number) => Number.isInteger(v) && v >= 1;
+
+export function CreateAIWizard({ devices, onCancel, onCreated, onOpenSettings, hidden }: {
   devices: Device[];
   onCancel: () => void;
   onCreated: (id: string) => void;
   onOpenSettings: () => void;
+  hidden?: boolean; // kept mounted (with everything typed so far) while Settings is open
 }) {
   const [step, setStep] = useState(0);
   const [name, setName] = useState("");
@@ -70,24 +74,53 @@ export function CreateAIWizard({ devices, onCancel, onCreated, onOpenSettings }:
   const [keyStatus, setKeyStatus] = useState<ApiKeyStatus | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [folderProblem, setFolderProblem] = useState<string | null>(null);
+  // Fields the user changed keep their values when the kind or approach changes.
+  const [touched, setTouched] = useState<Set<"steps" | "lr" | "batch_size" | "eval_every">>(new Set());
+  const touch = (k: "steps" | "lr" | "batch_size" | "eval_every") => setTouched((t) => (t.has(k) ? t : new Set(t).add(k)));
+  const [promptsTouched, setPromptsTouched] = useState(false);
+  const dialog = useRef<HTMLDivElement>(null);
+  const busyRun = useStore((st) => !!st.run?.running);
+  const busyGen = useStore((st) => Object.values(st.codegen).some((c) => c.running));
 
   useEffect(() => {
-    void window.ny.keyStatus().then(setKeyStatus);
-  }, []);
+    if (!hidden) void window.ny.keyStatus().then(setKeyStatus);
+  }, [hidden]);
   useEffect(() => {
     if (!folderTouched) void window.ny.defaultFolder(name).then(setFolder);
   }, [name, folderTouched]);
   useEffect(() => {
     const t = defaultTrain(kind, approach);
-    setTrain(t);
-    setLr(String(t.lr));
-    setPrompts(DEFAULT_PROMPTS[kind]);
+    // Only the fields the user hasn't changed take the new kind's defaults.
+    setTrain((cur) => ({
+      ...t,
+      device: cur.device,
+      steps: touched.has("steps") ? cur.steps : t.steps,
+      batch_size: touched.has("batch_size") ? cur.batch_size : t.batch_size,
+      eval_every: touched.has("eval_every") || touched.has("steps") ? cur.eval_every : t.eval_every,
+    }));
+    if (!touched.has("lr")) setLr(String(t.lr));
+    if (!promptsTouched) setPrompts(DEFAULT_PROMPTS[kind]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [kind, approach]);
+  // Check the folder as soon as it is chosen, not only at the last step.
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onCancel();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onCancel]);
+    if (!folder.trim()) return setFolderProblem(null);
+    let live = true;
+    const t = setTimeout(() => void window.ny.checkFolder(folder.trim()).then((p) => live && setFolderProblem(p)), 250);
+    return () => {
+      live = false;
+      clearTimeout(t);
+    };
+  }, [folder]);
+
+  const dirty = !!(name.trim() || description.trim() || (data.source === "local" ? data.path : data.id) || instructions.trim());
+  const requestClose = () => {
+    if (submitting) return;
+    if (dirty && !window.confirm("Close Create AI? What you entered will be lost.")) return;
+    onCancel();
+  };
+  useDialog(dialog, requestClose, !hidden);
 
   const hw = useMemo(() => hardwareFor(train.device, devices), [train.device, devices]);
   const live = useStore((st) => st.gpu);
@@ -128,13 +161,45 @@ export function CreateAIWizard({ devices, onCancel, onCreated, onOpenSettings }:
   const memName = hw ? (hw.kind === "gpu" ? `your ${shortName(hw.name)}'s ${hw.memory_gb} GB` : `your ${hw.memory_gb} GB of RAM`) : "your GPU";
 
   const dataOk = data.source === "local" ? data.path.trim().length > 0 : data.id.trim().length > 0;
+  const nameProblem = !name.trim()
+    ? null
+    : name.trim().length > 60
+      ? "Keep the name under 60 characters."
+      : /^[.\s]+$/.test(name.trim())
+        ? "Use at least one letter or number."
+        : null;
+
+  // Everything on the Settings step that would make the smoke test fail anyway.
+  const settingsProblems: string[] = [];
+  const lrNum = Number(lr);
+  if (!posInt(train.steps)) settingsProblems.push("Steps must be a whole number of at least 1.");
+  if (!(Number.isFinite(lrNum) && lrNum > 0 && lrNum < 1)) settingsProblems.push("Learning rate must be a number between 0 and 1, like 0.001 or 3e-4.");
+  if (!posInt(train.batch_size)) settingsProblems.push("Batch size must be a whole number of at least 1.");
+  if (train.eval_every != null && !posInt(train.eval_every)) settingsProblems.push("Evaluate every must be a whole number of at least 1.");
+  const archProblems = (a: Arch, what: string) => {
+    if (![a.layers, a.width, a.heads].every(posInt)) settingsProblems.push(`${what}: layers, width and heads must be whole numbers of at least 1.`);
+    else if (a.width % a.heads !== 0) settingsProblems.push(`${what}: width (${a.width}) must divide evenly by the number of heads (${a.heads}).`);
+  };
+  if (kind === "chatbot" && approach === "scratch") {
+    archProblems(scratch, "Model");
+    if (!posInt(context)) settingsProblems.push("Context must be a whole number of at least 1.");
+  }
+  if (kind === "chatbot" && approach === "finetune" && !(posInt(lora) && posInt(maxLen))) settingsProblems.push("LoRA rank and max tokens must be whole numbers of at least 1.");
+  if (kind === "text-classifier") {
+    archProblems(cls, "Model");
+    if (!posInt(clsMaxLen)) settingsProblems.push("Max bytes of text must be a whole number of at least 1.");
+  }
+
   const valid = [
-    name.trim().length > 0 && (kind !== "custom" || description.trim().length > 0),
-    folder.trim().length > 0,
+    name.trim().length > 0 && !nameProblem && (kind !== "custom" || description.trim().length > 0),
+    folder.trim().length > 0 && !folderProblem,
     dataOk,
-    train.steps > 0 && Number(lr) > 0 && train.batch_size > 0,
+    settingsProblems.length === 0,
     true,
   ];
+  const next = () => {
+    if (step < STEPS.length - 1 && valid[step]) setStep(step + 1);
+  };
 
   const submit = async () => {
     setSubmitting(true);
@@ -158,7 +223,7 @@ export function CreateAIWizard({ devices, onCancel, onCreated, onOpenSettings }:
     try {
       onCreated(await window.ny.createAI(input));
     } catch (e) {
-      setError(e instanceof Error ? e.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, "") : String(e));
+      setError(errText(e));
       setSubmitting(false);
     }
   };
@@ -176,8 +241,8 @@ export function CreateAIWizard({ devices, onCancel, onCreated, onOpenSettings }:
   ];
 
   return (
-    <div className="modal-back">
-      <div className="modal wizard" role="dialog" aria-label="Create AI">
+    <div className="modal-back" hidden={hidden}>
+      <div className="modal wizard" role="dialog" aria-modal="true" aria-label="Create AI" ref={dialog} tabIndex={-1}>
         <aside className="wizard-rail">
           <div className="wizard-rail-head">
             <LogoMark size={24} />
@@ -188,7 +253,7 @@ export function CreateAIWizard({ devices, onCancel, onCreated, onOpenSettings }:
               const reachable = i <= step || valid.slice(0, i).every(Boolean);
               return (
                 <li key={s.short}>
-                  <button className={`wstep ${i === step ? "on" : ""} ${i < step ? "done" : ""}`} disabled={!reachable} onClick={() => setStep(i)}>
+                  <button aria-current={i === step ? "step" : undefined} className={`wstep ${i === step ? "on" : ""} ${i < step ? "done" : ""}`} disabled={!reachable} onClick={() => setStep(i)}>
                     <span className="wstep-num">{i < step ? <Check size={12} strokeWidth={3} /> : i + 1}</span>
                     <span className="wstep-text">
                       <b>{s.short}</b>
@@ -215,22 +280,32 @@ export function CreateAIWizard({ devices, onCancel, onCreated, onOpenSettings }:
               <h2>{heads[step].title}</h2>
               <p className="muted">{heads[step].text}</p>
             </div>
-            <button className="btn ghost icon" onClick={onCancel} title="Close (Esc)"><X size={17} /></button>
+            <button className="btn ghost icon" onClick={requestClose} title="Close (Esc)" aria-label="Close"><X size={17} /></button>
           </header>
 
-          <div className="wizard-body">
+          <div
+            className="wizard-body"
+            onKeyDown={(e) => {
+              // Enter in a one-line field moves on, like a form.
+              const t = e.target as HTMLElement;
+              if (e.key === "Enter" && t.tagName === "INPUT" && step < STEPS.length - 1) {
+                e.preventDefault();
+                next();
+              }
+            }}
+          >
             {step === 0 && (
               <>
                 <label className="field">
                   <span className="label">Name</span>
-                  <input className="input-lg" autoFocus value={name} placeholder="e.g. Kevin" onChange={(e) => setName(e.target.value)} />
-                  <span className="hint">Versions will be called {shownName} V1, {shownName} V2, …</span>
+                  <input className="input-lg" autoFocus maxLength={80} value={name} placeholder="e.g. Kevin" onChange={(e) => setName(e.target.value)} aria-invalid={!!nameProblem} />
+                  <span className={nameProblem ? "hint bad" : "hint"}>{nameProblem ?? `Versions will be called ${shownName} V1, ${shownName} V2, …`}</span>
                 </label>
                 <div className="field">
                   <span className="label">What kind of AI?</span>
                   <div className="kind-grid">
                     {KINDS.map((k) => (
-                      <button key={k.kind} className={`kind ${kind === k.kind ? "on" : ""}`} onClick={() => setKind(k.kind)}>
+                      <button key={k.kind} aria-pressed={kind === k.kind} className={`kind ${kind === k.kind ? "on" : ""}`} onClick={() => setKind(k.kind)}>
                         <KindIcon kind={k.kind} size={34} />
                         <b>{KIND[k.kind].label === "Custom" ? "Something else" : KIND[k.kind].label}</b>
                         <span className="kind-text">{k.text}</span>
@@ -259,7 +334,7 @@ export function CreateAIWizard({ devices, onCancel, onCreated, onOpenSettings }:
                       if (p) { setFolder(p); setFolderTouched(true); }
                     }}>Browse…</button>
                   </div>
-                  <span className="hint">Pick a new or empty folder.</span>
+                  <span className={folderProblem ? "hint bad" : "hint"}>{folderProblem ?? "Pick a new or empty folder."}</span>
                 </div>
                 <div className="tree">
                   <div className="tree-row root"><FolderOpen size={14} /> {folder.split(/[\\/]/).pop() || shownName}</div>
@@ -278,13 +353,13 @@ export function CreateAIWizard({ devices, onCancel, onCreated, onOpenSettings }:
                   <div className="field">
                     <span className="label">How should it start?</span>
                     <div className="kind-grid two">
-                      <button className={`kind ${approach === "scratch" ? "on" : ""}`} onClick={() => setApproach("scratch")}>
+                      <button aria-pressed={approach === "scratch"} className={`kind ${approach === "scratch" ? "on" : ""}`} onClick={() => setApproach("scratch")}>
                         <span className="kind-icon tone-violet" style={{ width: 34, height: 34, borderRadius: 10 }}><Sprout size={17} /></span>
                         <b>From scratch</b>
                         <span className="kind-text">A brand-new model that is 100% yours. Learns from your data only, so it starts out babbling and needs lots of text.</span>
                         <span className="kind-check"><Check size={11} strokeWidth={3} /></span>
                       </button>
-                      <button className={`kind ${approach === "finetune" ? "on" : ""}`} onClick={() => setApproach("finetune")}>
+                      <button aria-pressed={approach === "finetune"} className={`kind ${approach === "finetune" ? "on" : ""}`} onClick={() => setApproach("finetune")}>
                         <span className="kind-icon tone-cyan" style={{ width: 34, height: 34, borderRadius: 10 }}><Rocket size={17} /></span>
                         <b>From a small open model</b>
                         <span className="kind-text">Starts from a model that already speaks English and teaches it your data with LoRA. Chats well quickly.</span>
@@ -353,7 +428,7 @@ export function CreateAIWizard({ devices, onCancel, onCreated, onOpenSettings }:
                     <span className="label">Model size</span>
                     <div className="seg wide">
                       {(["small", "medium", "large"] as const).map((s) => (
-                        <button key={s} className={customSize === s ? "on" : ""} onClick={() => setCustomSize(s)}><b>{s[0].toUpperCase() + s.slice(1)}</b></button>
+                        <button key={s} aria-pressed={customSize === s} className={customSize === s ? "on" : ""} onClick={() => setCustomSize(s)}><b>{s[0].toUpperCase() + s.slice(1)}</b></button>
                       ))}
                     </div>
                     <span className="hint">Claude picks the exact architecture to fit this size{hw ? ` and ${memName} (training stays under about ${hw.budget_gb} GB)` : " and your GPU"}.</span>
@@ -363,9 +438,9 @@ export function CreateAIWizard({ devices, onCancel, onCreated, onOpenSettings }:
                 <div className="field">
                   <span className="label">Training</span>
                   <div className="form-grid">
-                    <NumField label="Steps" value={train.steps} onChange={(v) => setTrain({ ...train, steps: v, eval_every: Math.max(10, Math.round(v / 10)) })} />
-                    <label>Learning rate<input className="mono" value={lr} onChange={(e) => setLr(e.target.value)} /></label>
-                    <NumField label="Batch size" value={train.batch_size} onChange={(v) => setTrain({ ...train, batch_size: v })} />
+                    <NumField label="Steps" value={train.steps} onChange={(v) => { touch("steps"); setTrain({ ...train, steps: v, eval_every: touched.has("eval_every") ? train.eval_every : Math.max(10, Math.round(v / 10)) }); }} />
+                    <label>Learning rate<input className="mono" value={lr} onChange={(e) => { touch("lr"); setLr(e.target.value); }} /></label>
+                    <NumField label="Batch size" value={train.batch_size} onChange={(v) => { touch("batch_size"); setTrain({ ...train, batch_size: v }); }} />
                     <label>
                       Device
                       <select value={train.device} onChange={(e) => setTrain({ ...train, device: e.target.value })}>
@@ -375,9 +450,15 @@ export function CreateAIWizard({ devices, onCancel, onCreated, onOpenSettings }:
                         ))}
                       </select>
                     </label>
-                    {advanced && <NumField label="Evaluate every" value={train.eval_every ?? 100} onChange={(v) => setTrain({ ...train, eval_every: v })} />}
+                    {advanced && <NumField label="Evaluate every" value={train.eval_every ?? 100} onChange={(v) => { touch("eval_every"); setTrain({ ...train, eval_every: v }); }} />}
                   </div>
                 </div>
+                {settingsProblems.length > 0 && (
+                  <div className="alert warn" role="alert">
+                    <AlertTriangle size={16} className="alert-icon" />
+                    <div className="grow">{settingsProblems.map((p) => <div key={p}>{p}</div>)}</div>
+                  </div>
+                )}
 
                 {estimate && (
                   <div className={`estimate ${over || tight ? "over" : ""}`}>
@@ -411,7 +492,7 @@ export function CreateAIWizard({ devices, onCancel, onCreated, onOpenSettings }:
                 {kind !== "image-classifier" && (
                   <label className="field">
                     <span className="label">Test prompts <span className="muted-2">one per line; every version answers these so you can compare</span></span>
-                    <textarea rows={4} className="mono" value={prompts} onChange={(e) => setPrompts(e.target.value)} />
+                    <textarea rows={4} className="mono" value={prompts} onChange={(e) => { setPromptsTouched(true); setPrompts(e.target.value); }} />
                   </label>
                 )}
                 <button className="link adv-toggle" onClick={() => setAdvanced(!advanced)}>
@@ -423,7 +504,7 @@ export function CreateAIWizard({ devices, onCancel, onCreated, onOpenSettings }:
             {step === 4 && (
               <>
                 <div className="review">
-                  <Row icon={<KindIcon kind={kind} size={26} />} k="AI" v={`${shownName} · ${KIND[kind].label}${kind === "chatbot" ? (approach === "finetune" ? `, fine-tuned from ${base}` : ", from scratch") : ""}`} />
+                  <Row icon={<KindIcon kind={kind} size={26} />} k="AI" v={`${shownName} · ${KIND[kind].label}${kind === "chatbot" ? (approach === "finetune" ? `, fine-tuned from ${baseId}` : ", from scratch") : ""}`} />
                   <Row icon={<span className="review-icon"><FolderOpen size={14} /></span>} k="Lives in" v={folder} mono />
                   <Row icon={<span className="review-icon"><Database size={14} /></span>} k="Data" v={data.source === "local" ? data.path : `${data.id} (${data.split ?? "train"})`} mono />
                   <Row icon={<span className="review-icon"><Settings2 size={14} /></span>} k="Model" v={Object.entries(model).map(([a, b]) => `${a} ${b}`).join(" · ")} mono />
@@ -440,6 +521,12 @@ export function CreateAIWizard({ devices, onCancel, onCreated, onOpenSettings }:
                     names in a folder) are sent along. A smoke test then runs ai.py on your GPU; if it fails, the error goes back to Claude, up to 3 retries.
                   </p>
                 </div>
+                {(busyRun || busyGen) && (
+                  <div className="alert warn">
+                    <AlertTriangle size={16} className="alert-icon" />
+                    <div className="grow">{busyRun ? "A training run is in progress." : "Claude is writing code for another AI."} Code generation can start once it finishes.</div>
+                  </div>
+                )}
                 {keyStatus?.source === "none" && (
                   <div className="alert warn">
                     <KeyRound size={16} className="alert-icon" />
@@ -458,13 +545,13 @@ export function CreateAIWizard({ devices, onCancel, onCreated, onOpenSettings }:
           </div>
 
           <footer className="wizard-foot">
-            <button className="btn ghost" onClick={onCancel}>Cancel</button>
+            <button className="btn ghost" onClick={requestClose}>Cancel</button>
             <div className="grow" />
             {step > 0 && <button className="btn" onClick={() => setStep(step - 1)}><ArrowLeft size={14} /> Back</button>}
             {step < STEPS.length - 1 ? (
-              <button className="btn primary" disabled={!valid[step]} onClick={() => setStep(step + 1)}>Next <ArrowRight size={14} /></button>
+              <button className="btn primary" disabled={!valid[step]} onClick={next}>Next <ArrowRight size={14} /></button>
             ) : (
-              <button className="btn primary" disabled={submitting} onClick={() => void submit()}>
+              <button className="btn primary" disabled={submitting || busyRun || busyGen} onClick={() => void submit()}>
                 <Wand2 size={15} /> {submitting ? "Starting…" : "Generate code"}
               </button>
             )}
@@ -491,7 +578,7 @@ function SizeSeg({ presets, value, rec, onPick }: { presets: SizePreset[]; value
   return (
     <div className="seg wide">
       {presets.map((p) => (
-        <button key={p.key} className={value === p.key ? "on" : ""} onClick={() => onPick(p.key)} title={`${p.arch.layers} layers × ${p.arch.width} wide, about ${p.vramGb.toFixed(1)} GB`}>
+        <button key={p.key} aria-pressed={value === p.key} className={value === p.key ? "on" : ""} onClick={() => onPick(p.key)} title={`${p.arch.layers} layers × ${p.arch.width} wide, about ${p.vramGb.toFixed(1)} GB`}>
           <b>{p.label}</b>
           <span className="num">{fmtCount(p.params)}</span>
           {p.key === rec && <span className="seg-rec">recommended</span>}
@@ -506,7 +593,7 @@ function NumField({ label, value, onChange }: { label: string; value: number; on
   return (
     <label>
       {label}
-      <input className="mono" type="number" min={1} value={value} onChange={(e) => onChange(Number(e.target.value))} />
+      <input className="mono" type="number" min={1} step={1} value={Number.isFinite(value) && value !== 0 ? value : ""} aria-invalid={!posInt(value)} onChange={(e) => onChange(e.target.value === "" ? 0 : Number(e.target.value))} />
     </label>
   );
 }

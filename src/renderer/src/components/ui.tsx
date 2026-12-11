@@ -1,6 +1,6 @@
 // Small building blocks shared by every screen.
 import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
-import { FlaskConical, Image as ImageIcon, MessageSquareText, Tags, type LucideIcon } from "lucide-react";
+import { Check, Copy, FlaskConical, Image as ImageIcon, MessageSquareText, Tags, X, type LucideIcon } from "lucide-react";
 import type { AIKind, Direction } from "../../../shared/types";
 import { fmtMetric } from "../format";
 
@@ -195,8 +195,8 @@ export function Sparkline({ values, height = 40, color = "#8b7cff", min, max, cl
   const id = useId();
   const v = values.filter(Number.isFinite);
   if (v.length < 2) return <div className={`sparkline empty ${className ?? ""}`} style={{ height }} />;
-  const lo = min ?? Math.min(...v);
-  const hi = max ?? Math.max(...v);
+  const lo = min ?? v.reduce((a, b) => (b < a ? b : a), Infinity);
+  const hi = max ?? v.reduce((a, b) => (b > a ? b : a), -Infinity);
   const span = hi - lo || 1;
   const W = 100;
   const pts = v.map((y, i) => [(i / (v.length - 1)) * W, 2 + (1 - (y - lo) / span) * (height - 4)] as const);
@@ -254,4 +254,95 @@ export function useMeasured<T extends HTMLElement>() {
   const ref = useRef<T>(null);
   const size = useSize(ref);
   return [ref, size] as const;
+}
+
+// ---------------------------------------------------------------- errors and dialogs
+
+/** Strip Electron's "Error invoking remote method ..." prefix from an IPC error. */
+export function errText(e: unknown): string {
+  const m = e instanceof Error ? e.message : String(e);
+  return m.replace(/^Error invoking remote method '[^']+': (Error: )?/, "");
+}
+
+/** An error message with Copy and (optionally) Dismiss buttons. */
+export function ErrorBox({ title, text, onDismiss, children, max = 4000 }: { title?: ReactNode; text: string; onDismiss?: () => void; children?: ReactNode; max?: number }) {
+  const [copied, setCopied] = useState(false);
+  const long = text.length > 160 || text.includes("\n");
+  return (
+    <div className="alert bad" role="alert">
+      <div className="grow min0">
+        {title && <b>{title} </b>}
+        {long ? <pre className="err">{text.length > max ? `…${text.slice(-max)}` : text}</pre> : text}
+        {children}
+      </div>
+      <div className="alert-tools">
+        <button
+          className="btn ghost icon sm"
+          title={copied ? "Copied" : "Copy the full error"}
+          aria-label="Copy the full error"
+          onClick={() => {
+            void navigator.clipboard.writeText(text);
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1500);
+          }}
+        >
+          {copied ? <Check size={14} /> : <Copy size={14} />}
+        </button>
+        {onDismiss && (
+          <button className="btn ghost icon sm" title="Dismiss" aria-label="Dismiss" onClick={onDismiss}>
+            <X size={14} />
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Makes a modal behave: focus moves into it, Tab stays inside it, Esc closes it,
+ * and focus goes back to where it was when it closes.
+ */
+export function useDialog(ref: RefObject<HTMLElement | null>, onClose: () => void, active = true) {
+  const close = useRef(onClose);
+  close.current = onClose;
+  // Remember what had focus before the dialog first rendered (its autofocus field takes focus on mount,
+  // before effects run), so closing can give it back.
+  const opener = useRef<HTMLElement | null | undefined>(undefined);
+  if (opener.current === undefined) opener.current = document.activeElement as HTMLElement | null;
+  useEffect(() => {
+    if (!active) return;
+    const el = ref.current;
+    const before = opener.current;
+    const focusables = () =>
+      el ? [...el.querySelectorAll<HTMLElement>('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')].filter((x) => x.offsetParent !== null) : [];
+    if (el && !el.contains(document.activeElement)) (el.querySelector<HTMLElement>("[autofocus]") ?? focusables()[0] ?? el).focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        close.current();
+      } else if (e.key === "Tab" && el) {
+        const f = focusables();
+        if (!f.length) return;
+        if (!el.contains(document.activeElement)) {
+          e.preventDefault();
+          f[0].focus();
+          return;
+        }
+        const first = f[0];
+        const last = f[f.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      if (before && before !== document.body && document.contains(before)) before.focus?.();
+    };
+  }, [ref, active]);
 }

@@ -1,11 +1,11 @@
 import { useEffect, useState } from "react";
-import { Check, CircleStop, Cpu, Gauge, LineChart as LineIcon, MessageCircle, Play, Scale, SquareTerminal, TrendingDown, X } from "lucide-react";
+import { Check, CircleStop, Cpu, Gauge, LineChart as LineIcon, MessageCircle, Play, Power, Scale, SquareTerminal, TrendingDown, X } from "lucide-react";
 import type { AIEntry } from "../../../shared/types";
 import { CompareTable, SampleCompare, Side, sideFromVersion } from "../components/Compare";
 import { ema, Legend, LineChart } from "../components/Chart";
 import { Devices } from "../components/Devices";
 import { Terminal } from "../components/Terminal";
-import { Card, Delta, ProgressRing, Sparkline, Stat, StatusBadge } from "../components/ui";
+import { Card, Delta, ErrorBox, errText, ProgressRing, Sparkline, Stat, StatusBadge } from "../components/ui";
 import { fmtCount, fmtDuration, fmtMetric } from "../format";
 import type { RunView } from "../store";
 
@@ -23,6 +23,15 @@ const PHASE_LABEL: Record<string, string> = {
   failed: "Failed",
 };
 
+/** "3:40 PM", or "Tue 3:40 PM" when it isn't today. */
+function finishTime(d: Date): string {
+  const time = d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) return time;
+  const days = (d.getTime() - now.getTime()) / 86_400_000;
+  return days < 6 ? `${d.toLocaleDateString(undefined, { weekday: "short" })} ${time}` : `${d.toLocaleDateString(undefined, { month: "short", day: "numeric" })} ${time}`;
+}
+
 /** The run's stages, as shown in the stepper. Each lists the harness phases it covers. */
 const STAGES: { label: string; phases: string[] }[] = [
   { label: "Prepare", phases: ["starting", "loading code", "loading data", "building model"] },
@@ -38,15 +47,34 @@ export function TrainingDashboard({ run, ai, onAsk, onTrainNext }: {
   onAsk: () => void;
   onTrainNext: () => void;
 }) {
-  const [stopping, setStopping] = useState(false);
+  const [stopRequested, setStopRequested] = useState(false);
+  const [stopError, setStopError] = useState<string | null>(null);
   const [, tick] = useState(0);
   useEffect(() => {
     const t = setInterval(() => tick((x) => x + 1), 1000);
     return () => clearInterval(t);
   }, []);
   useEffect(() => {
-    setStopping(false);
+    setStopRequested(false);
+    setStopError(null);
   }, [run.runId]);
+  const stopping = run.running && (stopRequested || run.stopping);
+  // Offer a hard stop if saving takes a while (or the harness is stuck loading).
+  // The stop time lives in the store, so this still works after leaving and reopening the dashboard.
+  const stopSince = run.stoppingSince;
+  const canForce = stopping && stopSince != null && Date.now() - stopSince > 15_000;
+  const stop = async (force = false) => {
+    if (!force && !window.confirm(`Stop training ${ai.settings?.name ?? "this AI"} V${run.version}?\n\nIt saves a checkpoint first, so you can resume it later.`)) return;
+    if (force && !window.confirm("Force-stop now? The run is killed without saving anything since its last checkpoint.")) return;
+    setStopError(null);
+    setStopRequested(true);
+    try {
+      await window.ny.stopTraining();
+    } catch (e) {
+      setStopRequested(false);
+      setStopError(errText(e));
+    }
+  };
 
   const name = ai.settings?.name ?? "AI";
   const s = run.step;
@@ -90,7 +118,8 @@ export function TrainingDashboard({ run, ai, onAsk, onTrainNext }: {
     : [];
 
   const stageIndex = failed ? -1 : STAGES.findIndex((st) => st.phases.includes(run.phase));
-  const finishAt = run.running && s?.eta ? new Date(Date.now() + s.eta * 1000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }) : null;
+  const skipped = run.done?.skipped_steps ?? s?.skipped_steps ?? 0;
+  const finishAt = run.running && s?.eta ? finishTime(new Date(Date.now() + s.eta * 1000)) : null;
   const recentLoss = smooth.slice(-120).map(([, y]) => y);
 
   return (
@@ -112,7 +141,9 @@ export function TrainingDashboard({ run, ai, onAsk, onTrainNext }: {
               <>
                 <div>
                   <div className="stat-label">Time left</div>
-                  <div className="hero-big num">{s ? fmtDuration(s.eta) : "—"}</div>
+                  <div className="hero-big num" title={s?.eta_rough ? "Rough until the first evaluation and checkpoint have been timed" : undefined}>
+                    {s ? <>{s.eta_rough && "~"}{fmtDuration(s.eta)}</> : "—"}
+                  </div>
                 </div>
                 <div className="hero-side">
                   <div><span className="muted-2">Elapsed</span> <b className="num">{fmtDuration(cur.elapsed)}</b></div>
@@ -152,16 +183,15 @@ export function TrainingDashboard({ run, ai, onAsk, onTrainNext }: {
 
         <div className="hero-actions">
           {run.running ? (
-            <button
-              className="btn danger"
-              disabled={stopping}
-              onClick={() => {
-                setStopping(true);
-                void window.ny.stopTraining();
-              }}
-            >
-              <CircleStop size={15} /> Stop &amp; save
-            </button>
+            canForce ? (
+              <button className="btn danger" onClick={() => void stop(true)} title="Kill the training process without waiting for it to save">
+                <Power size={15} /> Force stop
+              </button>
+            ) : (
+              <button className="btn danger" disabled={stopping} onClick={() => void stop()}>
+                <CircleStop size={15} /> {stopping ? "Stopping…" : "Stop & save"}
+              </button>
+            )
           ) : (
             <>
               <button className="btn primary" onClick={onTrainNext}>
@@ -177,10 +207,18 @@ export function TrainingDashboard({ run, ai, onAsk, onTrainNext }: {
         </div>
       </section>
 
-      {run.error && (
-        <div className="alert bad">
-          <X size={16} className="alert-icon" />
-          <div className="grow"><b>Training failed.</b> {run.error}</div>
+      {stopError && <ErrorBox title="Couldn't stop the run:" text={stopError} onDismiss={() => setStopError(null)} />}
+      {run.error && <ErrorBox title={run.oom ? "Out of GPU memory." : "Training failed."} text={run.error} />}
+      {run.warnings.length > 0 && (
+        <div className="alert warn">
+          <div className="grow">{run.warnings[run.warnings.length - 1]}</div>
+        </div>
+      )}
+      {skipped > 0 && (
+        <div className="alert warn">
+          <div className="grow">
+            {fmtCount(skipped)} step{skipped === 1 ? " was" : "s were"} skipped because the loss or gradients became NaN or infinite. If this keeps happening, lower the learning rate.
+          </div>
         </div>
       )}
 

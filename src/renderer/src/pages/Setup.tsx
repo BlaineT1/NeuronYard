@@ -1,23 +1,13 @@
-import { useEffect, useState } from "react";
 import { Download, HardDrive, SquareTerminal, XCircle } from "lucide-react";
 import type { SetupStatus } from "../../../shared/types";
 import { Terminal } from "../components/Terminal";
 import { LogoMark } from "../components/ui";
+import { store, useStore } from "../store";
 
 /** Shown when the Python environment is missing: installs PyTorch and friends. */
 export function Setup({ status, onDone }: { status: SetupStatus; onDone: () => void }) {
-  const [chunks] = useState<string[]>([]);
-  const [, force] = useState(0);
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
-  useEffect(
-    () =>
-      window.ny.onSetupLine((l) => {
-        chunks.push(l + "\r\n");
-        force((x) => x + 1);
-      }),
-    [chunks],
-  );
+  // The install and its log live in the store, so leaving this screen doesn't lose them or allow a second install.
+  const install = useStore((s) => s.install);
   return (
     <div className="page narrow">
       <section className="empty-hero setup-hero">
@@ -31,20 +21,15 @@ export function Setup({ status, onDone }: { status: SetupStatus; onDone: () => v
         <div className="setup-why"><HardDrive size={14} /> {status.error}</div>
         <button
           className="btn primary lg"
-          disabled={busy}
+          disabled={install.running}
           onClick={async () => {
-            setBusy(true);
-            setFailed(false);
-            const ok = await window.ny.installSetup();
-            setBusy(false);
-            if (ok) onDone();
-            else setFailed(true);
+            if (await store.install()) onDone();
           }}
         >
-          <Download size={16} /> {busy ? "Installing…" : "Install"}
+          <Download size={16} /> {install.running ? "Installing…" : install.failed ? "Try again" : "Install"}
         </button>
       </section>
-      {failed && (
+      {install.failed && (
         <div className="alert bad">
           <XCircle size={16} className="alert-icon" />
           <div className="grow">Install failed. The terminal below shows why.</div>
@@ -55,9 +40,9 @@ export function Setup({ status, onDone }: { status: SetupStatus; onDone: () => v
           <SquareTerminal size={14} />
           <span>Install log</span>
           <span className="grow" />
-          {busy && <span className="term-live"><i className="pulse" /> installing</span>}
+          {install.running && <span className="term-live"><i className="pulse" /> installing</span>}
         </header>
-        <Terminal chunks={chunks} />
+        <Terminal chunks={install.chunks} />
       </section>
     </div>
   );

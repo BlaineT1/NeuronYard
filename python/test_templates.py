@@ -57,6 +57,8 @@ CASES = {
 
 
 def main():
+    for s in (sys.stdout, sys.stderr):
+        s.reconfigure(encoding="utf-8", errors="replace")
     work = os.path.abspath(sys.argv[1])
     steps = int(sys.argv[sys.argv.index("--train") + 1]) if "--train" in sys.argv else 0
     only = [a for a in sys.argv[2:] if a in CASES]

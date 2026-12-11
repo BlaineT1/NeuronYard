@@ -58,7 +58,7 @@ def read_local(path, limit):
     parts, n = [], 0
     for fp in files:
         ext = os.path.splitext(fp)[1].lower()
-        with open(fp, encoding="utf-8", errors="replace") as f:
+        with open(fp, encoding="utf-8-sig", errors="replace") as f:
             if ext in (".jsonl", ".json"):
                 raw = f.read()
                 rows = json.loads(raw) if raw.lstrip().startswith("[") else [json.loads(l) for l in raw.splitlines() if l.strip()]
@@ -109,10 +109,9 @@ def load_data(cfg):
     ctx = int(cfg["model"].get("context", 256))
     if len(data) < 4 * (ctx + 1):
         raise ValueError(f"Only {len(data)} bytes of text; need at least {4 * (ctx + 1)}.")
-    split = int(len(data) * 0.9)
+    # The last 10% (at least two contexts' worth) is held out; it never overlaps the training text.
+    split = min(int(len(data) * 0.9), len(data) - 2 * (ctx + 1) - 1)
     train, val = data[:split], data[split:]
-    if len(val) < ctx + 2:
-        val = data[-(ctx + 2) * 4:]
     bs = int(cfg["train"].get("batch_size", 32))
     per_epoch = max(1, len(train) // (bs * ctx))
     g = torch.Generator().manual_seed(0)

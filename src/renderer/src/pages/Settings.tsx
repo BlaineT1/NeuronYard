@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Cpu, KeyRound, RefreshCw, ShieldCheck } from "lucide-react";
 import type { ApiKeyStatus, SetupStatus } from "../../../shared/types";
-import { Card, StatusBadge } from "../components/ui";
+import { Card, errText, StatusBadge } from "../components/ui";
 
 export function Settings({ setup, onRecheck }: { setup: SetupStatus | null; onRecheck: () => void }) {
   const [status, setStatus] = useState<ApiKeyStatus | null>(null);
@@ -34,25 +34,36 @@ export function Settings({ setup, onRecheck }: { setup: SetupStatus | null; onRe
           {status?.source === "none" && "No key yet. Paste one below, or set the ANTHROPIC_API_KEY environment variable and restart."}
         </p>
         <div className="row">
-          <input className="grow mono" style={{ width: "auto" }} type="password" value={key} placeholder="sk-ant-…" onChange={(e) => setKey(e.target.value)} />
+          <input className="grow mono" style={{ width: "auto" }} type="password" aria-label="Claude API key" autoComplete="off" spellCheck={false} value={key} placeholder="sk-ant-…" onChange={(e) => setKey(e.target.value)} />
           <button
             className="btn primary"
             disabled={!key.trim()}
             onClick={async () => {
               try {
-                await window.ny.saveKey(key);
+                await window.ny.saveKey(key.trim());
                 setKey("");
                 setMsg("Saved.");
                 refresh();
               } catch (e) {
-                setMsg(e instanceof Error ? e.message : String(e));
+                setMsg(errText(e));
               }
             }}
           >
             Save key
           </button>
           {status?.source === "saved" && (
-            <button className="btn" onClick={async () => { await window.ny.clearKey(); setMsg("Removed."); refresh(); }}>
+            <button
+              className="btn"
+              onClick={async () => {
+                try {
+                  await window.ny.clearKey();
+                  setMsg("Removed.");
+                } catch (e) {
+                  setMsg(errText(e));
+                }
+                refresh();
+              }}
+            >
               Remove
             </button>
           )}

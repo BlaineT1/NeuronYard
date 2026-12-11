@@ -35,7 +35,9 @@ def read_pairs(cfg, limit):
     if d["source"] == "hf":
         from datasets import load_dataset
         split = d.get("split") or "train"
-        ds = load_dataset(d["id"], d.get("config") or None, split=f"{split}[:{limit * 5}]" if limit else split)
+        ds = load_dataset(d["id"], d.get("config") or None, split=split)
+        if limit:  # many datasets are sorted by label: sample across the whole split
+            ds = ds.shuffle(seed=0).select(range(min(len(ds), limit * 5)))
         names = getattr(ds.features.get("label"), "names", None) if hasattr(ds, "features") else None
         pairs = []
         for r in ds:
@@ -48,10 +50,11 @@ def read_pairs(cfg, limit):
     if os.path.isdir(path) and any(os.path.isdir(os.path.join(path, x)) for x in os.listdir(path)):
         for lab in sorted(os.listdir(path)):
             for fp in glob.glob(os.path.join(path, lab, "*.txt")):
-                with open(fp, encoding="utf-8", errors="replace") as f:
+                with open(fp, encoding="utf-8-sig", errors="replace") as f:
                     pairs.append((f.read(), lab))
     else:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        # utf-8-sig: Excel's "CSV UTF-8" starts with a BOM; newline="" as the csv module wants.
+        with open(path, encoding="utf-8-sig", errors="replace", newline="") as f:
             if path.lower().endswith(".csv"):
                 rows = list(csv.DictReader(f))
             else:
@@ -96,9 +99,12 @@ def load_data(cfg):
     if len(labels) < 2:
         raise ValueError(f"Need at least 2 different labels; found {labels}.")
     cfg["model"]["labels"] = labels           # build_model reads this
+    if len(pairs) < 10:
+        raise ValueError(f"Found only {len(pairs)} labelled examples; need at least 10 "
+                         "(and many more for a useful classifier).")
     max_len = int(cfg["model"].get("max_len", 256))
     bs = int(cfg["train"].get("batch_size", 32))
-    n_val = max(bs, len(pairs) // 10)
+    n_val = min(max(1, len(pairs) // 10), len(pairs) - 1)
     val, train = pairs[:n_val], pairs[n_val:]
     info = {"examples": len(pairs), "classes": len(labels),
             "description": f"{len(pairs):,} examples in {len(labels)} classes: {', '.join(labels[:8])}"}
@@ -158,7 +164,11 @@ def save(model, out_dir):
 
 
 def load(out_dir, cfg, device):
-    ckpt = torch.load(os.path.join(out_dir, "model.pt"), map_location=device)
+    ckpt = torch.load(os.path.join(out_dir, "model.pt"), map_location="cpu")
+    data_labels = cfg["model"].get("labels")  # set by load_data when training continues
+    if data_labels is not None and list(data_labels) != list(ckpt["labels"]):
+        raise ValueError(f"The saved model knows the labels {ckpt['labels']}, but the data has "
+                         f"{list(data_labels)}. Train a fresh version instead of continuing from this one.")
     cfg["model"]["labels"] = ckpt["labels"]
     model = build_model(cfg, device)
     model.load_state_dict(ckpt["state"])

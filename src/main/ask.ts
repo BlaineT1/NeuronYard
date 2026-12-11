@@ -1,5 +1,5 @@
 // Keeps one trained version loaded in a Python process for the Ask box.
-import { runPython, PyProcess } from "./python";
+import { killTree, runPython, PyProcess } from "./python";
 import type { HarnessEvent } from "../shared/types";
 
 interface Session {
@@ -42,20 +42,33 @@ function open(dir: string, version: number): Session {
   return session;
 }
 
+/** Longest wait for one answer (loading a big model the first time is included). */
+const ANSWER_TIMEOUT_MS = 5 * 60_000;
+
 export async function ask(dir: string, version: number, prompt: string): Promise<string> {
   const s = open(dir, version);
   await s.ready;
   const id = s.nextId++;
-  return new Promise((resolve) => {
-    s.pending.set(id, resolve);
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      s.pending.delete(id);
+      close();
+      reject(new Error("The model took too long to answer, so it was stopped. Try a shorter question."));
+    }, ANSWER_TIMEOUT_MS);
+    s.pending.set(id, (out) => {
+      clearTimeout(timer);
+      resolve(out);
+    });
     s.py.proc.stdin.write(JSON.stringify({ id, prompt }) + "\n");
   });
 }
 
+/** Unload the chat model (frees its GPU memory). */
 export function close() {
   if (session) {
-    session.py.proc.stdin.end();
-    session.py.proc.kill();
+    const { proc } = session.py;
     session = null;
+    proc.stdin.end();
+    killTree(proc);
   }
 }

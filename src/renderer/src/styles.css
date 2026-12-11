@@ -809,3 +809,19 @@ pre.code { margin: 0; padding: 12px 0; font-family: var(--mono); font-size: 12.5
 .meter-track.stacked .meter-used { height: 100%; background: repeating-linear-gradient(135deg, rgba(255, 255, 255, 0.16) 0 4px, rgba(255, 255, 255, 0.07) 4px 8px); border-radius: 99px 0 0 99px; }
 .meter-track.stacked .meter-used + .meter-fill { border-radius: 0 99px 99px 0; }
 .meter-track.stacked .meter-budget { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; border-radius: 2px; background: rgba(255, 255, 255, 0.45); }
+
+/* ---------------------------------------------------------------- fixes and quality-of-life */
+.modal-back[hidden] { display: none; }
+.alert-tools { display: flex; gap: 2px; align-self: flex-start; flex: none; margin: -4px -6px -4px 0; }
+.btn.icon.sm { width: 28px; }
+.hint.bad { color: #ff8fa0; }
+input[aria-invalid="true"] { border-color: rgba(255, 107, 129, 0.55); }
+.ai-hero-title .btn.icon.sm { opacity: 0; transition: opacity 0.15s; }
+.ai-hero:hover .ai-hero-title .btn.icon.sm, .ai-hero-title .btn.icon.sm:focus-visible { opacity: 1; }
+.rename { display: flex; align-items: center; gap: 6px; }
+.rename input { font-size: 22px; font-weight: 650; height: 40px; width: min(420px, 50vw); }
+.quitting { z-index: 50; }
+.quitting-box { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 28px 36px; border-radius: 16px; background: var(--bg-side, #0b0c10); border: 1px solid var(--border); text-align: center; max-width: 360px; }
+svg.spin { animation: spin 1s linear infinite; }
+:focus-visible { outline: 2px solid rgba(139, 124, 255, 0.7); outline-offset: 2px; }
+.chip:disabled { opacity: 0.45; cursor: not-allowed; }

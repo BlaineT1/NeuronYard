@@ -32,15 +32,29 @@ export interface RunView {
   samples: Sample[];
   done: Extract<HarnessEvent, { type: "done" }> | null;
   error: string | null;
+  oom: boolean;
+  warnings: string[]; // the latest few warning events
   exitCode: number | null | undefined;
+  stopping: boolean; // Stop was pressed; the harness is saving
+  stoppingSince: number | null;
   chunks: string[]; // terminal output
+}
+
+/** Above this many loss points, the older half is thinned so long runs stay light. */
+const MAX_LOSS_POINTS = 6000;
+/** Above this many terminal chunks, only the newest half is kept (the terminal redraws once). */
+const MAX_CHUNKS = 8000;
+
+function thin(points: [number, number][]): [number, number][] {
+  const half = Math.floor(points.length / 2);
+  return [...points.slice(0, half).filter((_, i) => i % 2 === 0), ...points.slice(half)];
 }
 
 function emptyRun(r: Pick<RunState, "runId" | "aiId" | "version" | "smoke" | "running">): RunView {
   return {
     ...r, phase: "starting", devices: [], device: null, torch: null, cuda: null, params: null, trainable: null, data: {},
     totalSteps: null, startStep: 0, step: null, loss: [], evals: [], directions: {}, headline: null, samples: [],
-    done: null, error: null, exitCode: undefined, chunks: [],
+    done: null, error: null, oom: false, warnings: [], exitCode: undefined, stopping: false, stoppingSince: null, chunks: [],
   };
 }
 
@@ -52,6 +66,12 @@ export function applyEvent(v: RunView, e: HarnessEvent): RunView {
       Object.assign(out, { devices: e.devices, device: e.device, torch: e.torch, cuda: e.cuda });
       break;
     case "phase":
+      if (e.phase === "stopping") {
+        out.stopping = true;
+        out.stoppingSince ??= Date.now();
+        out.chunks.push(`${C.yellow}── stopping: saving a checkpoint ──${C.reset}\r\n`);
+        break;
+      }
       out.phase = e.phase;
       // Training and evaluation alternate all run long; their own log lines already say so.
       if (e.phase !== "evaluating" && !(e.phase === "training" && out.evals.length)) out.chunks.push(`${C.cyan}── ${e.phase} ──${C.reset}\r\n`);
@@ -66,7 +86,8 @@ export function applyEvent(v: RunView, e: HarnessEvent): RunView {
     case "step":
       out.step = e;
       out.totalSteps = e.total;
-      out.loss.push([e.step, e.loss]);
+      if (Number.isFinite(e.loss)) out.loss.push([e.step, e.loss]);
+      if (out.loss.length > MAX_LOSS_POINTS) out.loss = thin(out.loss);
       break;
     case "eval":
       out.evals.push([e.step, e.metrics]);
@@ -83,21 +104,34 @@ export function applyEvent(v: RunView, e: HarnessEvent): RunView {
       break;
     case "error":
       out.error = e.message;
+      out.oom = !!e.oom;
       out.phase = "failed";
       out.chunks.push(`${C.red}${C.bold}✖ ${e.message}${C.reset}\r\n`);
       break;
     case "log":
       out.chunks.push(colorLog(e.line) + "\r\n");
       break;
+    case "warning":
+      out.warnings = [...out.warnings.slice(-4), e.message];
+      out.chunks.push(`${C.yellow}⚠ ${e.message}${C.reset}\r\n`);
+      break;
     case "exit":
       out.running = false;
+      out.stopping = false;
       out.exitCode = e.code;
-      if (e.code !== 0 && !out.error) {
-        out.error = `Python exited with code ${e.code}.`;
-        out.phase = "failed";
+      if (e.code !== 0 && !out.error && !out.done) {
+        if (e.stopped || v.stopping) {
+          // Force-stopped (or killed after the grace period): it stopped, it didn't fail.
+          out.phase = "stopped";
+          out.chunks.push(`${C.yellow}■ stopped before it finished saving${C.reset}\r\n`);
+        } else {
+          out.error = `Python exited with code ${e.code}.`;
+          out.phase = "failed";
+        }
       }
       break;
   }
+  if (out.chunks.length > MAX_CHUNKS) out.chunks = out.chunks.slice(-MAX_CHUNKS / 2);
   return out;
 }
 
@@ -117,6 +151,10 @@ export interface CodegenView {
   chunks: string[];
   result: { code: string; notes: string; attempts: number } | null;
   error: string | null;
+  cancelled?: boolean;
+  needsKey?: boolean;
+  restored?: boolean; // the previous working ai.py was put back
+  change?: string; // the "Change with Claude" instruction, so Try again repeats it
 }
 
 function applyCodegen(v: CodegenView | undefined, aiId: string, e: CodegenEvent): CodegenView {
@@ -145,10 +183,11 @@ function applyCodegen(v: CodegenView | undefined, aiId: string, e: CodegenEvent)
       out.chunks.push(`\r\n${C.green}${C.bold}✔ ai.py passed its smoke test (attempt ${e.attempts}).${C.reset}\r\n`);
       break;
     case "failed":
-      Object.assign(out, { running: false, error: e.error, status: "Failed" });
-      out.chunks.push(`\r\n${C.red}${C.bold}✖ ${crlf(e.error)}${C.reset}\r\n`);
+      Object.assign(out, { running: false, error: e.error, status: e.cancelled ? "Cancelled" : "Failed", cancelled: !!e.cancelled, needsKey: !!e.needsKey, restored: !!e.restored });
+      out.chunks.push(`\r\n${e.cancelled ? C.yellow : C.red}${C.bold}${e.cancelled ? "■" : "✖"} ${crlf(e.error)}${C.reset}\r\n`);
       break;
   }
+  if (out.chunks.length > MAX_CHUNKS) out.chunks = out.chunks.slice(-MAX_CHUNKS / 2);
   return out;
 }
 
@@ -160,10 +199,23 @@ interface State {
   gpu: GpuStats | null;
   gpuHist: number[]; // recent use % of the first GPU, oldest first
   aisVersion: number; // bumped when the AI list may have changed
+  chats: Record<string, ChatTurn[]>; // Ask conversations by AI id, kept while the app runs
+  asking: Record<string, number>; // AI id → version with a question in flight
+  install: { running: boolean; failed: boolean; chunks: string[] };
+  quitting: boolean;
+  setupDoneCount: number; // bumped when an install finishes, so the app re-checks Python
+}
+
+export interface ChatTurn {
+  who: "you" | "ai";
+  text: string;
+  version?: number;
+  ms?: number;
+  error?: boolean;
 }
 
 const early = new Map<string, HarnessEvent[]>();
-let state: State = { run: null, codegen: {}, gpu: null, gpuHist: [], aisVersion: 0 };
+let state: State = { run: null, codegen: {}, gpu: null, gpuHist: [], aisVersion: 0, chats: {}, asking: {}, install: { running: false, failed: false, chunks: [] }, quitting: false, setupDoneCount: 0 };
 const subs = new Set<() => void>();
 const set = (patch: Partial<State>) => {
   state = { ...state, ...patch };
@@ -184,8 +236,39 @@ export const store = {
     early.clear();
     set({ run: v });
   },
-  resetCodegen(aiId: string) {
-    set({ codegen: { ...state.codegen, [aiId]: { aiId, running: true, status: "Starting…", chunks: [], result: null, error: null } } });
+  resetCodegen(aiId: string, change?: string) {
+    set({ codegen: { ...state.codegen, [aiId]: { aiId, running: true, status: "Starting…", chunks: [], result: null, error: null, change } } });
+  },
+  /** Show a code-generation request that was refused before it started. */
+  failCodegen(aiId: string, error: string) {
+    const v = state.codegen[aiId];
+    set({ codegen: { ...state.codegen, [aiId]: applyCodegen(v, aiId, { type: "failed", error }) } });
+  },
+  dismissCodegen(aiId: string) {
+    const { [aiId]: _gone, ...rest } = state.codegen;
+    set({ codegen: rest });
+  },
+  setChat(aiId: string, turns: ChatTurn[]) {
+    set({ chats: { ...state.chats, [aiId]: turns } });
+  },
+  setAsking(aiId: string, version: number | null) {
+    const { [aiId]: _was, ...rest } = state.asking;
+    set({ asking: version == null ? rest : { ...rest, [aiId]: version } });
+  },
+  /** Run the Python installer; its log is kept here so it survives leaving the screen. */
+  async install(): Promise<boolean> {
+    if (state.install.running) return false;
+    set({ install: { running: true, failed: false, chunks: [] } });
+    let ok = false;
+    try {
+      ok = await window.ny.installSetup();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, "") : String(e);
+      state.install.chunks.push(`${C.red}${msg}${C.reset}\r\n`);
+    }
+    set({ install: { running: false, failed: !ok, chunks: state.install.chunks } });
+    if (ok) store.refreshAIs();
+    return ok;
   },
 };
 
@@ -197,6 +280,15 @@ let started = false;
 export async function startStore() {
   if (started) return;
   started = true;
+  window.ny.onSetupLine((line) => {
+    state.install.chunks.push(line + "\r\n");
+    set({ install: { ...state.install, running: true } });
+  });
+  window.ny.onQuitting(() => set({ quitting: true }));
+  // The install can outlive a reloaded window; its end still arrives here.
+  window.ny.onSetupDone((ok) => {
+    set({ install: { ...state.install, running: false, failed: !ok }, setupDoneCount: state.setupDoneCount + 1 });
+  });
   window.ny.onGpuStats((gpu) => set({ gpu, gpuHist: gpu.gpus.length ? [...state.gpuHist, gpu.gpus[0].util].slice(-90) : state.gpuHist }));
   window.ny.onCodegen(({ aiId, event }) => {
     set({ codegen: { ...state.codegen, [aiId]: applyCodegen(state.codegen[aiId], aiId, event) } });
@@ -207,20 +299,28 @@ export async function startStore() {
     if (!run || run.runId !== runId) {
       // Either a smoke test (shown in the code-generation log instead) or a training run whose
       // beginRun() hasn't happened yet; keep a few events in case it's the latter.
+      // Smoke tests are many and short: only the newest few unknown runs are kept.
       const list = early.get(runId) ?? [];
       if (list.length < 500) list.push(event);
+      early.delete(runId);
       early.set(runId, list);
+      while (early.size > 3) early.delete(early.keys().next().value!);
       return;
     }
     run = applyEvent(run, event);
     set({ run });
     if (event.type === "exit" || event.type === "done") store.refreshAIs();
   });
+  const gen = await window.ny.currentCodegen();
+  if (gen && !state.codegen[gen.aiId]) store.resetCodegen(gen.aiId, gen.change);
+  if (await window.ny.isInstalling()) set({ install: { ...state.install, running: true } });
   const cur = await window.ny.currentRun();
   if (cur && !cur.smoke) {
     let v = emptyRun(cur);
     for (const e of cur.events) v = applyEvent(v, e);
     v.running = cur.running;
+    v.stopping = !!cur.stopping;
+    v.stoppingSince = cur.stoppingSince ?? (cur.stopping ? Date.now() : null);
     set({ run: v });
   }
 }

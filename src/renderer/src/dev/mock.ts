@@ -1,5 +1,6 @@
 // A fake `window.ny` for designing the UI in a normal browser (npm run preview:ui).
 // Only loaded in development when the Electron preload bridge is missing.
+import type { NeuronYardApi } from "../../../preload/index";
 import type {
   AIEntry,
   AISettings,
@@ -294,7 +295,7 @@ async function codegen(aiId: string) {
 
 // ---------------------------------------------------------------- the API
 export function installMock() {
-  const api = {
+  const api: NeuronYardApi = {
     checkSetup: async () => (params.has("setup") ? { ok: false, python: null, devices: [], error: "The Python environment isn't set up yet (.venv is missing)." } : { ok: true, python: "C:\\dev\\NeuronYard\\.venv\\Scripts\\python.exe (3.14.0)", torch: "2.11.0+cu128", cuda: "12.8", devices: [...(NO_GPU ? [] : [{ id: "cuda:0", kind: "gpu" as const, name: GPU_NAME, memory_gb: VRAM }]), { id: "cpu", kind: "cpu" as const, name: "CPU", memory_gb: 32 }] }),
     installSetup: async () => {
       for (const l of ["Creating .venv…", "Installing torch (CUDA 12.8)…", "Successfully installed torch-2.11.0"]) {
@@ -304,9 +305,19 @@ export function installMock() {
       return true;
     },
     onSetupLine: (cb: Listener<string>) => on(listeners.setup, cb),
+    isInstalling: async () => false,
+    onSetupDone: () => () => {},
     listAIs: async () => structuredClone(ais),
     getAI: async (id: string) => getAI(id),
-    removeAI: async () => {},
+    removeAI: async (id: string) => {
+      const i = ais.findIndex((a) => a.id === id);
+      if (i >= 0) ais.splice(i, 1);
+    },
+    renameAI: async (id: string, name: string) => {
+      const ai = ais.find((a) => a.id === id);
+      if (ai?.settings) ai.settings.name = name.trim();
+    },
+    checkFolder: async (dir: string) => (/kevin$/i.test(dir) ? "That folder already holds an AI. Pick another folder." : null),
     openFolder: async () => "",
     readCode: async () => CODE,
     defaultFolder: async (name: string) => `C:\\Users\\me\\Documents\\NeuronYard\\${name || "My AI"}`,
@@ -319,6 +330,8 @@ export function installMock() {
       return id;
     },
     regenerate: async (aiId: string) => void codegen(aiId),
+    cancelCodegen: async () => {},
+    currentCodegen: async () => null,
     onCodegen: (cb: Listener<{ aiId: string; event: CodegenEvent }>) => on(listeners.codegen, cb),
     startTraining: async (aiId: string) => {
       const ai = ais.find((a) => a.id === aiId)!;
@@ -326,10 +339,12 @@ export function installMock() {
     },
     stopTraining: async () => {
       stopFlag = true;
+      return { stopping: true, forced: false };
     },
     currentRun: async () => (current ? structuredClone(current) : null),
     onTrainEvent: (cb: Listener<{ runId: string; event: HarnessEvent }>) => on(listeners.train, cb),
     onGpuStats: (cb: Listener<GpuStats>) => on(listeners.gpu, cb),
+    onQuitting: () => () => {},
     ask: async (_id: string, _v: number, prompt: string) => {
       await sleep(900);
       return /who/i.test(prompt) ? "Hey! I'm Kevin, your own AI. I learned everything I know from your chats." : "Pretty good! I spent it learning from your data.";

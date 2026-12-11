@@ -27,11 +27,17 @@ the last one. Every retrain makes a new version: *Kevin V1*, *Kevin V2*, *Kevin 
   - loss and evaluation charts you can hover over for exact values;
   - training speed, and a live terminal;
   - GPU and CPU use, VRAM and temperature.
-  - **Stop & save** keeps a checkpoint you can resume from.
+  - **Stop & save** keeps a checkpoint you can resume from. Runs also save a checkpoint at every
+    evaluation, so a crash or a closed laptop loses little. Closing the app during a run asks first, then
+    stops and saves before it quits.
+  - A notification tells you when a run finishes while NeuronYard is in the background.
 - **Versions and comparison.** Each training run is saved as a new version. The Versions tab sets the new
   version beside the previous one: scores, settings that changed, and both versions' answers to the same
   test prompts.
-- **Chat.** Talk to any version of a chatbot you trained. It runs on your own computer.
+- **Chat.** Talk to any version of a chatbot you trained. It runs on your own computer, and pauses while
+  training uses the GPU.
+- **Change with Claude.** Describe a change to an AI's code; if Claude's new version doesn't pass the smoke
+  test (or you cancel), your previous working `ai.py` is put back.
 
 | | |
 |---|---|
@@ -114,13 +120,16 @@ powershell -ExecutionPolicy Bypass -File scripts\make-shortcut.ps1
 
 1. Click **Create AI** (or press **Ctrl+N**).
 2. Give it a name, for example *Kevin*, and pick **Chatbot**.
-3. Choose its folder (the default is `Documents\NeuronYard\Kevin`).
+3. Choose its folder (the default is `Documents\NeuronYard\Kevin`, or `%USERPROFILE%\NeuronYard\Kevin`
+   when Documents is synced by OneDrive, which doesn't cope well with multi-GB checkpoints).
 4. Pick your data: a `.txt` or `.jsonl` file of your own, or one of the suggested public datasets such as
    `roneneldan/TinyStories`.
 5. Pick a size. The recommended one fits your GPU.
 6. Click **Generate code**, wait for Claude and the smoke test, then click **Train V1**.
 
 When V1 is done, change the data or the settings and click **Train V2** to see whether it gets better.
+If you switch to data in a different format (other column names, say), use **Change with Claude** on the
+Code tab first so `ai.py` can read it.
 
 ## How it works
 
@@ -149,7 +158,7 @@ Kevin/
   ai.py                  the model code
   versions/
     v1/  metrics.json  samples.json  model.pt (or adapter files)
-    v2/  …
+    v2/  …  trainer_state.pt (while a version can still be resumed)
 ```
 
 Copy the folder to back up an AI or move it to another computer; **Open AI folder…** adds it back to the
@@ -189,10 +198,12 @@ these to the URL to preview other states:
 .venv\Scripts\python.exe python\test_templates.py .uitest\templates --train 300
 
 # drive the real app with Playwright (screenshots go to <work folder>\screenshots)
-node scripts\ui-test.mjs .uitest\run1 train <an AI folder>
+node scripts\ui-test.mjs .uitest\run1 train <an AI folder>     # train the next version, chat, compare
+node scripts\ui-test.mjs .uitest\run2 resume <an AI folder>    # start, Stop & save partway, then Resume
 ```
 
-The UI test gives the app its own settings folder, so your real list of AIs is untouched.
+The UI test gives the app its own settings folder, so your real list of AIs is untouched. It does add
+versions to the AI folder you give it, so point it at a copy.
 
 ## Troubleshooting
 
@@ -207,4 +218,10 @@ The UI test gives the app its own settings folder, so your real list of AIs is u
 - **"CUDA is not available" or training runs on the CPU.** Update your NVIDIA driver, then reinstall
   PyTorch with the `--index-url https://download.pytorch.org/whl/cu128` command above.
 - **"Out of memory" during training.** Pick a smaller size or a lower batch size, and close games or other
-  GPU-heavy programs. The memory bar in the wizard shows how much other programs are using.
+  GPU-heavy programs. The memory bar in the wizard shows how much other programs are using. The run saves
+  a checkpoint before it stops, so you can resume after freeing memory.
+- **Stop seems stuck.** Stopping saves a checkpoint first, which can take a little while for big models.
+  After 15 seconds the button becomes **Force stop**, which ends the run straight away (keeping the last
+  checkpoint).
+- **A version says "failed" with a Resume button.** It crashed but saved a checkpoint; **Resume** continues
+  from there with the settings it started with.

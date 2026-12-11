@@ -52,7 +52,7 @@ def read_records(cfg, limit):
     out = []
     for fp in files:
         ext = os.path.splitext(fp)[1].lower()
-        with open(fp, encoding="utf-8", errors="replace") as f:
+        with open(fp, encoding="utf-8-sig", errors="replace") as f:
             raw = f.read()
         if ext in (".jsonl", ".json"):
             rows = json.loads(raw) if raw.lstrip().startswith("[") else [json.loads(l) for l in raw.splitlines() if l.strip()]
@@ -64,12 +64,41 @@ def read_records(cfg, limit):
     return out[:limit] if limit else out
 
 
-def render(tok, item):
+def segments(tok, item):
+    """(text, trained?) pieces of one example. Only assistant replies (and their
+    end-of-turn token) are trained; the system prompt, including the one Qwen's
+    chat template adds by itself, and the user turns are context only."""
     if isinstance(item, str):
-        return item + (tok.eos_token or "")
-    if tok.chat_template:
-        return tok.apply_chat_template(item, tokenize=False)
-    return "".join(f"{'User' if m['role'] == 'user' else 'Bot'}: {m['content']}\n" for m in item) + (tok.eos_token or "")
+        return [(item + (tok.eos_token or ""), True)]
+    if not tok.chat_template:
+        out = []
+        for m in item:
+            if m["role"] == "user":
+                out.append((f"User: {m['content']}\n", False))
+            elif m["role"] == "assistant":
+                out += [("Bot: ", False), (f"{m['content']}\n", True)]
+        return out + [(tok.eos_token or "", True)] if out and out[-1][1] else out
+    out, done = [], ""
+    for i, m in enumerate(item):
+        if m["role"] != "assistant" or i == 0:
+            continue
+        head = tok.apply_chat_template(item[:i], tokenize=False, add_generation_prompt=True)
+        full = tok.apply_chat_template(item[:i + 1], tokenize=False)
+        if not (head.startswith(done) and full.startswith(head)):
+            # This chat template re-renders earlier turns; fall back to training on everything.
+            return [(tok.apply_chat_template(item, tokenize=False), True)]
+        out += [(head[len(done):], False), (full[len(head):], True)]
+        done = full
+    return out
+
+
+def tokenize(tok, item, max_len):
+    ids, labels = [], []
+    for text, trained in segments(tok, item):
+        t = tok(text, add_special_tokens=False)["input_ids"] if text else []
+        ids += t
+        labels += t if trained else [-100] * len(t)
+    return ids[:max_len], labels[:max_len]
 
 
 class Batches:
@@ -89,13 +118,15 @@ class Batches:
 
 
 def collate(rows, pad_id):
-    n = max(len(r) for r in rows)
+    """rows: (token ids, labels) pairs; labels are -100 where nothing is trained."""
+    n = max(len(ids) for ids, _ in rows)
     ids = torch.full((len(rows), n), pad_id, dtype=torch.long)
+    labels = torch.full((len(rows), n), -100, dtype=torch.long)
     mask = torch.zeros((len(rows), n), dtype=torch.long)
-    for i, r in enumerate(rows):
+    for i, (r, lab) in enumerate(rows):
         ids[i, :len(r)] = torch.tensor(r)
+        labels[i, :len(lab)] = torch.tensor(lab)
         mask[i, :len(r)] = 1
-    labels = ids.masked_fill(mask == 0, -100)
     return {"input_ids": ids, "attention_mask": mask, "labels": labels}
 
 
@@ -114,15 +145,20 @@ def load_data(cfg):
         raise ValueError(f"Found only {len(records)} examples; need at least 4.")
     tok = get_tokenizer(cfg)
     max_len = int(cfg["model"].get("max_len", 512))
-    examples = [tok(render(tok, r), add_special_tokens=False)["input_ids"][:max_len] for r in records]
-    examples = [e for e in examples if len(e) > 1]
+    examples = [tokenize(tok, r, max_len) for r in records]
+    # Keep examples with at least one trained token (labels shift by one inside the model).
+    examples = [e for e in examples if any(l != -100 for l in e[1][1:])]
+    if len(examples) < 4:
+        raise ValueError(f"Only {len(examples)} examples have an assistant reply that fits in "
+                         f"max_len={max_len} tokens; need at least 4.")
     random.Random(0).shuffle(examples)
     n_val = max(2, len(examples) // 20)
     val, train = examples[:n_val], examples[n_val:]
     bs = int(cfg["train"].get("batch_size", 8))
     eval_set = [collate(val[i:i + bs], tok.pad_token_id) for i in range(0, min(len(val), bs * (1 if smoke else 20)), bs)]
-    info = {"examples": len(examples), "tokens": sum(len(e) for e in examples), "unit": "tokens",
-            "description": f"{len(examples):,} conversations, {sum(len(e) for e in examples):,} tokens"}
+    tokens = sum(len(ids) for ids, _ in examples)
+    info = {"examples": len(examples), "tokens": tokens, "unit": "tokens",
+            "description": f"{len(examples):,} conversations, {tokens:,} tokens"}
     return Batches(train, bs, tok.pad_token_id), eval_set, info
 
 
@@ -146,8 +182,11 @@ def _finish(model, cfg, device):
 
 def _base(cfg):
     from transformers import AutoModelForCausalLM
-    return AutoModelForCausalLM.from_pretrained(cfg["model"].get("base_model", DEFAULT_BASE),
-                                                dtype=torch.bfloat16)
+    model = AutoModelForCausalLM.from_pretrained(cfg["model"].get("base_model", DEFAULT_BASE),
+                                                 dtype=torch.bfloat16)
+    if cfg["model"].get("gradient_checkpointing"):  # less GPU memory, a bit slower
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    return model
 
 
 def build_model(cfg, device):
@@ -155,9 +194,10 @@ def build_model(cfg, device):
 
 
 def train_step(model, batch, device):
-    batch = {k: v.to(device) for k, v in batch.items()}
+    items = int(batch["attention_mask"].sum())  # counted on the CPU, so no GPU wait
+    batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
     out = model(**batch)
-    return {"loss": out.loss, "items": int(batch["attention_mask"].sum())}
+    return {"loss": out.loss, "items": items}
 
 
 def evaluate(model, eval_set, device):

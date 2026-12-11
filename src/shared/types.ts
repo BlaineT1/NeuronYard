@@ -60,6 +60,8 @@ export interface VersionMetrics {
   history?: { loss: [number, number][]; eval: [number, Record<string, number>][] };
   items_per_sec?: number | null;
   error?: string;
+  skipped_steps?: number; // steps skipped because the loss or gradients were NaN/inf
+  resumable?: boolean;
 }
 
 export interface Sample {
@@ -71,6 +73,7 @@ export interface VersionInfo {
   version: number;
   metrics: VersionMetrics | null;
   samples: Sample[];
+  resumable?: boolean; // a checkpoint (trainer_state.pt) lets this version continue
 }
 
 export interface AIEntry {
@@ -104,13 +107,14 @@ export type HarnessEvent =
   | { type: "phase"; phase: string }
   | { type: "info"; params: number; trainable_params: number; data: Record<string, unknown> }
   | { type: "plan"; total_steps: number; start_step: number; eval_every: number }
-  | { type: "step"; step: number; total: number; loss: number; lr: number; epoch: number; elapsed: number; eta: number; steps_per_sec: number; items_per_sec: number | null }
+  | { type: "step"; step: number; total: number; loss: number; lr: number; epoch: number; elapsed: number; eta: number; steps_per_sec: number; items_per_sec: number | null; eta_rough?: boolean; skipped_steps?: number }
   | { type: "eval"; step: number; metrics: Record<string, number>; directions: Record<string, Direction>; headline: string | null }
   | { type: "samples"; step: number; samples: Sample[] }
-  | { type: "done"; status: "done" | "stopped" | "smoke-ok"; metrics: Record<string, number>; elapsed: number; steps_done?: number }
-  | { type: "error"; message: string; traceback: string }
+  | { type: "done"; status: "done" | "stopped" | "smoke-ok"; metrics: Record<string, number>; elapsed: number; steps_done?: number; skipped_steps?: number }
+  | { type: "error"; message: string; traceback: string; oom?: boolean; stopped?: boolean }
   | { type: "log"; line: string }
-  | { type: "exit"; code: number | null };
+  | { type: "warning"; message: string; step?: number } // something went wrong but training continues (e.g. a checkpoint couldn't be saved)
+  | { type: "exit"; code: number | null; stopped?: boolean }; // stopped: Stop was pressed before it exited
 
 export interface RunState {
   runId: string;
@@ -118,6 +122,8 @@ export interface RunState {
   version: number;
   smoke: boolean;
   running: boolean;
+  stopping?: boolean; // Stop was pressed; the harness is saving
+  stoppingSince?: number; // when Stop was pressed (ms since epoch)
   events: HarnessEvent[];
 }
 
@@ -156,7 +162,7 @@ export type CodegenEvent =
   | { type: "thinking"; delta: string } // a summary of Claude's reasoning, before the code
   | { type: "smoke"; event: HarnessEvent }
   | { type: "done"; code: string; notes: string; attempts: number }
-  | { type: "failed"; error: string };
+  | { type: "failed"; error: string; cancelled?: boolean; needsKey?: boolean; restored?: boolean };
 
 export interface ApiKeyStatus {
   source: "env" | "saved" | "none";

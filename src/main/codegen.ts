@@ -1,20 +1,28 @@
 // Claude writes ai.py; the harness smoke-tests it; failures go back to Claude.
 // This is the only place the Claude API is used.
 import Anthropic from "@anthropic-ai/sdk";
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync, openSync, readSync, closeSync } from "node:fs";
+import { copyFileSync, existsSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, openSync, readSync, closeSync } from "node:fs";
 import { join, relative } from "node:path";
 import type { AISettings, CodegenEvent, HarnessEvent } from "../shared/types";
 import { pythonDir } from "./python";
-import { saveSettings } from "./registry";
+import { readSettings, saveSettings } from "./registry";
 import { savedKey } from "./secrets";
-import { failureReport, onRunEvent, startRun } from "./trainer";
+import { failureReport, onRunEvent, startRun, stopAndWait } from "./trainer";
 
 const MODEL = "claude-opus-5-5";
 const MAX_RETRIES = 3;
 
 function client() {
-  const key = savedKey();
-  return new Anthropic(key ? { apiKey: key } : {});
+  const apiKey = savedKey() ?? process.env.ANTHROPIC_API_KEY;
+  if (!apiKey) throw new MissingKeyError();
+  // The address is fixed so a stray ANTHROPIC_BASE_URL can never send the key anywhere else.
+  return new Anthropic({ apiKey, baseURL: "https://api.anthropic.com" });
+}
+
+class MissingKeyError extends Error {
+  constructor() {
+    super("No Claude API key found. Add one in Settings, or set ANTHROPIC_API_KEY.");
+  }
 }
 
 const read = (p: string) => readFileSync(p, "utf8");
@@ -44,19 +52,45 @@ export function dataPreview(s: AISettings): string {
   if (!existsSync(d.path)) return `The path ${d.path} does not exist.`;
   const st = statSync(d.path);
   if (st.isFile()) return `File ${d.path} (${(st.size / 1e6).toFixed(2)} MB). First 1500 characters:\n${head(d.path, 1500)}`;
+  // Count files per sub-folder (one level down is usually one class), then list a few files from each.
   const files: string[] = [];
-  const walk = (dir: string) => {
-    for (const n of readdirSync(dir)) {
-      if (files.length >= 40) return;
+  const perFolder = new Map<string, number>();
+  const walk = (dir: string, depth: number) => {
+    let entries: string[] = [];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      return;
+    }
+    let shown = 0;
+    for (const n of entries) {
       const p = join(dir, n);
-      if (statSync(p).isDirectory()) walk(p);
-      else files.push(p);
+      let isDir = false;
+      try {
+        isDir = statSync(p).isDirectory();
+      } catch {
+        continue;
+      }
+      if (isDir) {
+        if (depth < 3) walk(p, depth + 1);
+      } else {
+        const top = relative(d.path, dir) || ".";
+        perFolder.set(top, (perFolder.get(top) ?? 0) + 1);
+        if (shown < 4 && files.length < 60) {
+          files.push(p);
+          shown++;
+        }
+      }
     }
   };
-  walk(d.path);
+  walk(d.path, 0);
   const firstText = files.find((f) => /\.(txt|md|csv|jsonl?|log)$/i.test(f));
+  const folders = [...perFolder.entries()].slice(0, 80);
   return [
-    `Folder ${d.path}. First ${files.length} files:`,
+    `Folder ${d.path}. Files per sub-folder (${perFolder.size} folders):`,
+    ...folders.map(([f, n]) => `  ${f}: ${n} files`),
+    perFolder.size > folders.length ? `  ... and ${perFolder.size - folders.length} more folders` : "",
+    `Some of the files:`,
     ...files.map((f) => "  " + relative(d.path, f)),
     firstText ? `\nStart of ${relative(d.path, firstText)}:\n${head(firstText, 800)}` : "",
   ].join("\n");
@@ -126,6 +160,7 @@ function parseReply(text: string): { code: string; notes: string } | null {
 async function callClaude(
   messages: Anthropic.Beta.BetaMessageParam[],
   emit: (e: CodegenEvent) => void,
+  signal: AbortSignal,
 ): Promise<{ text: string; content: Anthropic.Beta.BetaContentBlock[] }> {
   const stream = client().beta.messages.stream({
     model: MODEL,
@@ -137,7 +172,7 @@ async function callClaude(
     thinking: { type: "adaptive", display: "summarized" },
     system: systemPrompt(),
     messages,
-  });
+  }, { signal });
   let started = false;
   stream.on("thinking", (delta) => emit({ type: "thinking", delta }));
   stream.on("text", (delta) => {
@@ -167,13 +202,16 @@ async function smokeTest(aiId: string, dir: string, emit: (e: CodegenEvent) => v
     for (const p of early) if (p.id === id) emit({ type: "smoke", event: p.e });
     const { code, events } = await finished;
     const ok = code === 0 && events.some((e) => e.type === "done" && e.status === "smoke-ok");
-    return { ok, report: ok ? "" : failureReport(events) };
+    // A smoke test that was stopped (cancel, quitting) says nothing about the code, so it isn't sent to Claude.
+    const stopped = !ok && events.some((e) => e.type === "error" && e.stopped);
+    return { ok, stopped, report: ok ? "" : failureReport(events) };
   } finally {
     off();
   }
 }
 
 function apiErrorText(e: unknown): string {
+  if (e instanceof MissingKeyError) return e.message;
   if (e instanceof Anthropic.AuthenticationError) return "The Claude API key was rejected. Check it in Settings.";
   if (e instanceof Anthropic.PermissionDeniedError) return "This API key isn't allowed to use Claude Opus 5.5.";
   if (e instanceof Anthropic.RateLimitError) return "The Claude API is rate-limiting this key. Wait a minute and try again.";
@@ -183,22 +221,115 @@ function apiErrorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-let busy = false;
+let busy: { aiId: string; abort: AbortController; change?: string } | null = null;
+
+/** The AI whose code is being generated right now, if any. */
+export function generatingFor(): string | null {
+  return busy?.aiId ?? null;
+}
+
+/** The generation in progress and its "Change with Claude" text (so a reloaded window can retry the same change). */
+export function currentGeneration(): { aiId: string; change?: string } | null {
+  return busy ? { aiId: busy.aiId, change: busy.change } : null;
+}
+
+// Files NeuronYard keeps next to ai.py while Claude rewrites it. The names are its own, so a user's
+// ai.py.bak is never touched.
+const BACKUP = ".ai.py.neuronyard-bak";
+const MARKER = ".codegen-in-progress";
+
+/**
+ * If code generation was cut off (the app was killed mid-way), put the last working ai.py back.
+ * The untested attempt is kept as ai.failed.py.
+ */
+export function recoverInterruptedCodegen(dir: string) {
+  const marker = join(dir, MARKER);
+  if (!existsSync(marker)) return;
+  let hadCode = true;
+  try {
+    hadCode = JSON.parse(readFileSync(marker, "utf8")).hadCode !== false;
+  } catch {
+    /* assume it had code */
+  }
+  const existing = join(dir, "ai.py");
+  const backup = join(dir, BACKUP);
+  if (existsSync(backup)) {
+    if (existsSync(existing)) copyFileSync(existing, join(dir, "ai.failed.py"));
+    renameSync(backup, existing); // replaces the untested attempt
+  } else if (!hadCode && existsSync(existing)) {
+    renameSync(existing, join(dir, "ai.failed.py"));
+  }
+  unlinkSync(marker);
+}
+
+/** Cancel the code generation in progress (the Claude call and any smoke test). */
+export async function cancelGenerate() {
+  if (!busy) return;
+  busy.abort.abort();
+  await stopAndWait(15_000);
+}
+
+const isAbort = (e: unknown) => e instanceof Anthropic.APIUserAbortError || (e instanceof Error && e.name === "AbortError");
 
 /**
  * Generate (or change) ai.py for the AI in `dir`, smoke-testing each attempt.
  * `change` is an instruction for changing existing code ("Change with Claude").
+ * Until an attempt passes, the AI's working ai.py is kept safe and put back if
+ * every attempt fails or the user cancels.
  */
 export async function generate(aiId: string, dir: string, settings: AISettings, emit: (e: CodegenEvent) => void, change?: string) {
-  if (busy) throw new Error("Code is already being generated.");
-  busy = true;
+  if (busy) throw new Error("Code is already being generated for another AI. Wait for it or cancel it.");
+  const abort = new AbortController();
+  busy = { aiId, abort, change };
+  const existing = join(dir, "ai.py");
+  const backup = join(dir, BACKUP);
+  const marker = join(dir, MARKER);
+  let hadCode = false;
+  let backedUp = false;
+  let started = false; // the marker is written; from here on ai.py may be replaced
+  let passed = false;
+
+  /** Put the last working ai.py back (or keep the failed attempt aside as ai.failed.py). */
+  const restore = (): boolean => {
+    if (!started) return hadCode;
+    try {
+      if (hadCode) {
+        // renameSync replaces the failed attempt in one step; ai.py is never missing.
+        if (backedUp && existsSync(backup)) {
+          renameSync(backup, existing);
+          return true;
+        }
+        return false; // no backup was made, so ai.py was never changed
+      }
+      if (existsSync(existing)) renameSync(existing, join(dir, "ai.failed.py"));
+      return false;
+    } catch {
+      return false;
+    } finally {
+      try {
+        if (existsSync(marker)) unlinkSync(marker);
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+  const fail = (error: string, extra: Partial<Extract<CodegenEvent, { type: "failed" }>> = {}) =>
+    emit({ type: "failed", error, restored: restore(), ...extra });
+
   try {
+    recoverInterruptedCodegen(dir);
+    hadCode = existsSync(existing);
+    if (hadCode) {
+      copyFileSync(existing, backup);
+      backedUp = true;
+    }
+    writeFileSync(marker, JSON.stringify({ hadCode, started_at: new Date().toISOString() }));
+    started = true;
     const messages: Anthropic.Beta.BetaMessageParam[] = [];
-    const existing = join(dir, "ai.py");
-    if (change && existsSync(existing)) {
+    if (change && hadCode) {
       messages.push({
         role: "user",
-        content: `${requestPrompt(settings)}\n\nThis AI already has the ai.py below. Change it as follows, keeping everything else working:\n<change>${change}</change>\n\n<current_ai_py>\n${read(existing)}\n</current_ai_py>`,
+        content: `${requestPrompt(settings)}\n\nThis AI already has the ai.py below. Change it as follows, keeping everything else working:\n<change>${change}</change>\n\n<current_ai_py>\n${read(backup)}\n</current_ai_py>`,
       });
     } else {
       messages.push({ role: "user", content: requestPrompt(settings) });
@@ -206,13 +337,14 @@ export async function generate(aiId: string, dir: string, settings: AISettings, 
 
     let lastError = "";
     for (let attempt = 1; attempt <= MAX_RETRIES + 1; attempt++) {
+      if (abort.signal.aborted) return fail("Cancelled.", { cancelled: true });
       emit({ type: "status", text: attempt === 1 ? "Claude is planning the code…" : `Attempt ${attempt}: Claude is fixing the code…` });
       let reply: Awaited<ReturnType<typeof callClaude>>;
       try {
-        reply = await callClaude(messages, emit);
+        reply = await callClaude(messages, emit, abort.signal);
       } catch (e) {
-        emit({ type: "failed", error: apiErrorText(e) });
-        return;
+        if (isAbort(e) || abort.signal.aborted) return fail("Cancelled.", { cancelled: true });
+        return fail(apiErrorText(e), { needsKey: e instanceof MissingKeyError || e instanceof Anthropic.AuthenticationError });
       }
       // Pass the whole reply back (thinking blocks included) so later turns build on it unedited.
       messages.push({ role: "assistant", content: reply.content as Anthropic.Beta.BetaContentBlockParam[] });
@@ -225,9 +357,13 @@ export async function generate(aiId: string, dir: string, settings: AISettings, 
       writeFileSync(existing, parsed.code);
       emit({ type: "status", text: `Smoke test ${attempt}: running 2 training steps, an evaluation and a save/load check on your GPU…` });
       const result = await smokeTest(aiId, dir, emit);
+      if (abort.signal.aborted || result.stopped) return fail(abort.signal.aborted ? "Cancelled." : "The smoke test was stopped before it finished.", { cancelled: true });
       if (result.ok) {
+        passed = true;
+        // Settings may have changed while Claude worked (for example a training run saved new ones).
+        const latest = readSettings(dir) ?? settings;
         saveSettings(dir, {
-          ...settings,
+          ...latest,
           codegen: { model: MODEL, generated_at: new Date().toISOString(), notes: parsed.notes, attempts: attempt, template: templatesFor(settings).join(", ") },
         });
         emit({ type: "done", code: parsed.code, notes: parsed.notes, attempts: attempt });
@@ -240,8 +376,19 @@ export async function generate(aiId: string, dir: string, settings: AISettings, 
         content: `The smoke test (python -m neuronyard.runner --smoke) failed with this output:\n<error>\n${result.report.slice(-6000)}\n</error>\nFix ai.py. Reply with the complete corrected file in the same format.`,
       });
     }
-    emit({ type: "failed", error: `The code still failed after ${MAX_RETRIES + 1} attempts. Last error:\n${lastError}` });
+    fail(`The code still failed after ${MAX_RETRIES + 1} attempts. Last error:\n${lastError}`);
+  } catch (e) {
+    fail(e instanceof Error ? e.message : String(e));
   } finally {
-    busy = false;
+    if (passed) {
+      for (const f of [backup, marker]) {
+        try {
+          if (existsSync(f)) unlinkSync(f);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    busy = null;
   }
 }
